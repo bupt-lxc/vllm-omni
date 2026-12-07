@@ -14,7 +14,7 @@ import copy
 import gc
 import math
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from functools import partial
 from typing import TYPE_CHECKING, Any, ClassVar, cast
@@ -1496,6 +1496,8 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         states: list[StepRequestState],
         input_batch: InputBatch,
         interrupted: bool = False,
+        *,
+        failed_request_ids: Collection[str] = (),
     ) -> None:
         """Step-after update: clear cached state for completed request."""
         if isinstance(input_batch.latents, list):
@@ -1514,12 +1516,15 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         self.input_batch = input_batch
         scatter_latents(states, input_batch)
 
-        # Include per-request errors, whose cache entries were already removed.
+        # Include per-request errors tracked in failed_request_ids or already removed from state_cache.
         self.release_step_requests(
             [
                 state.request_id
                 for state in states
-                if interrupted or state.request_denoise_completed or state.request_id not in self.state_cache
+                if interrupted
+                or state.request_denoise_completed
+                or state.request_id in failed_request_ids
+                or state.request_id not in self.state_cache
             ]
         )
 
@@ -1693,12 +1698,19 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             num_waiting_reqs=scheduler_output.num_waiting_reqs,
             use_mixfusion=scheduler_output.use_mixfusion,
         )
+
+        def _release_grouped_request(req_id: str) -> None:
+            self.release_step_requests([req_id])
+            if self.od_config.diffusion_kv_mode is DiffusionKVCacheMode.PAGED_SCHEDULER:
+                self.remove_diffusion_kv_requests([req_id])
+
         return advance_chunk(
             request_id,
             self.state_cache,
             output,
             partial(run_step, continuation),
             previous_step=previous_step_in_chunk,
+            release_request=_release_grouped_request,
         )
 
     def _step_execution_batch(self, states: Sequence[StepRequestState]) -> ExecutionBatch:
@@ -1750,6 +1762,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             )
             if input_batch is None:
                 return BatchRunnerOutput.from_list(runner_output_list)
+            failed_request_ids: set[str] = set()
             attn_metadata: dict[str, Any] = {}
 
             kv_backend = getattr(self, "diffusion_kv_backend", None)
@@ -1871,7 +1884,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                                 )
                             )
                         except Exception as per_req_exc:
-                            self.state_cache.pop(req.request_id, None)
+                            failed_request_ids.add(req.request_id)
                             logger.error(
                                 "Stepwise per-request error for %s: %s",
                                 req.request_id,
@@ -1913,7 +1926,9 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                 terminal_request_ids = [
                     runner_output.request_id for runner_output in runner_output_list if runner_output.finished
                 ]
-                self._update_states_after(states, input_batch, pipeline_interrupted)
+                self._update_states_after(
+                    states, input_batch, pipeline_interrupted, failed_request_ids=failed_request_ids
+                )
                 if self.od_config.diffusion_kv_mode is DiffusionKVCacheMode.PAGED_SCHEDULER and terminal_request_ids:
                     self.remove_diffusion_kv_requests(terminal_request_ids)
 

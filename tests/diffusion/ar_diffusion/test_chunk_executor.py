@@ -2,10 +2,17 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Chunk execution preserves the scheduler's final-step interaction boundary."""
 
-import pytest
+import multiprocessing as mp
+from datetime import timedelta
+from pathlib import Path
 
+import pytest
+import torch
+
+from vllm_omni.diffusion.data import DiffusionOutput
+from vllm_omni.diffusion.distributed import parallel_state
 from vllm_omni.diffusion.worker.chunk_executor import advance_chunk
-from vllm_omni.diffusion.worker.utils import BatchRunnerOutput, RunnerOutput, StepRequestState
+from vllm_omni.diffusion.worker.utils import BatchRunnerOutput, RunnerOutput, StepRequestState, StepWait
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -67,3 +74,128 @@ def test_chunk_does_not_advance_after_output_or_cancellation():
     assert advance_chunk("a", {"a": state}, output, unexpected, previous_step=0) is output
     output.get_request_output("a").finished = False
     assert advance_chunk("a", {}, output, unexpected, previous_step=0) is output
+
+
+def test_chunk_budget_exhaustion_releases_request_through_callback():
+    state = StepRequestState("a", OmniDiffusionSamplingParams(), chunk_num_steps=2)
+    states = {"a": state}
+    released: list[str] = []
+    output = BatchRunnerOutput.from_list([RunnerOutput(request_id="a", step_index=0)])
+    advance = _ChunkStepper(state, stuck=True)
+
+    def release(request_id: str) -> None:
+        released.append(request_id)
+        assert states.pop(request_id) is state
+
+    result = advance_chunk("a", states, output, advance, previous_step=0, release_request=release)
+
+    assert advance.calls == [0]
+    assert released == ["a"]
+    assert not states
+    member = result.get_request_output("a")
+    assert member is not None and member.finished
+    assert member.result is not None and member.result.error == "Chunk did not complete within 2 denoise steps"
+
+
+def _assert_chunk_step_consensus(
+    rank: int, *, failed_rank: int | None = None, fail_on_advance: bool = False, diverged: bool = False
+) -> None:
+    state = StepRequestState("a", OmniDiffusionSamplingParams(), chunk_num_steps=4, step_in_chunk=1)
+    states = {"a": state}
+    released: list[str] = []
+    stepper = _ChunkStepper(state)
+    local_error = (
+        DiffusionOutput(error="invalid chunk input", error_status_code=422, error_type="UnprocessableEntityError")
+        if rank == failed_rank
+        else None
+    )
+    first = RunnerOutput(request_id="a", step_index=1, result=None if fail_on_advance else local_error)
+    if diverged:
+        if rank == 1:
+            states.clear()
+        else:
+            first.wait_for_interaction = StepWait()
+            first.streaming_media_duration = 1.0
+            first.streaming_next_media_duration = 2.0
+    output = BatchRunnerOutput.from_list([] if diverged and rank == 1 else [first])
+
+    def advance() -> BatchRunnerOutput:
+        result = stepper()
+        if fail_on_advance and local_error is not None:
+            member = result.get_request_output("a")
+            assert member is not None
+            member.result = local_error
+        return result
+
+    def release(request_id: str) -> None:
+        released.append(request_id)
+        states.pop(request_id, None)
+
+    output = advance_chunk("a", states, output, advance, previous_step=0, release_request=release)
+
+    member = output.get_request_output("a")
+    assert member is not None
+    if failed_rank is None and not diverged:
+        assert stepper.calls == [1, 2]
+        assert not released
+        assert states == {"a": state}
+        assert state.step_in_chunk == member.step_index == 3
+        assert not member.finished and member.result is None
+        return
+
+    assert stepper.calls == ([1] if fail_on_advance else [])
+    assert not states
+    assert released == ["a"]
+    assert member.finished and member.result is not None
+    if diverged:
+        assert member.result.error == "Stepwise chunk execution diverged across ranks for request a"
+        assert member.wait_for_interaction is None
+        assert member.streaming_media_duration == member.streaming_next_media_duration == 0.0
+    else:
+        expected = "invalid chunk input"
+        if rank == failed_rank:
+            assert member.result is local_error
+        else:
+            expected = f"Stepwise chunk execution failed on rank {failed_rank}: {expected}"
+        assert member.result.error == expected
+        assert member.result.error_status_code == 422
+        assert member.result.error_type == "UnprocessableEntityError"
+
+
+def _chunk_consensus_worker(rank: int, rendezvous: str) -> None:
+    torch.distributed.init_process_group(
+        "gloo", init_method=f"file://{rendezvous}", rank=rank, world_size=2, timeout=timedelta(seconds=30)
+    )
+    try:
+        world_group = parallel_state.init_world_group([0, 1], rank, "gloo")
+        parallel_state._WORLD = world_group
+        setattr(world_group, "device_group", object())
+        _assert_chunk_step_consensus(rank, failed_rank=1)
+        _assert_chunk_step_consensus(rank, failed_rank=0)
+        _assert_chunk_step_consensus(rank, failed_rank=1, fail_on_advance=True)
+        _assert_chunk_step_consensus(rank, diverged=True)
+        _assert_chunk_step_consensus(rank)
+    finally:
+        parallel_state._WORLD = None
+        torch.distributed.destroy_process_group()
+
+
+def test_chunk_step_consensus_across_gloo_ranks(tmp_path: Path):
+    if not torch.distributed.is_available() or not torch.distributed.is_gloo_available():
+        pytest.skip("Test requires Gloo")
+
+    ctx = mp.get_context("spawn")
+    workers = []
+    try:
+        for rank in range(2):
+            worker = ctx.Process(target=_chunk_consensus_worker, args=(rank, str(tmp_path / "rendezvous")))
+            worker.start()
+            workers.append(worker)
+        for rank, worker in enumerate(workers):
+            worker.join(timeout=60)
+            assert worker.exitcode == 0, f"Chunk consensus worker {rank} exit code: {worker.exitcode}"
+    finally:
+        for worker in workers:
+            if worker.is_alive():
+                worker.kill()
+            worker.join(timeout=5)
