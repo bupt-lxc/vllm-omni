@@ -14,7 +14,7 @@ import copy
 import gc
 import math
 import time
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from functools import partial
 from typing import TYPE_CHECKING, Any, ClassVar, cast
@@ -92,7 +92,11 @@ from vllm_omni.diffusion.sched.interface import (
     NewRequestData,
     validate_new_request_data_identity,
 )
-from vllm_omni.diffusion.worker.chunk_executor import advance_chunk
+from vllm_omni.diffusion.worker.chunk_executor import (
+    advance_chunk,
+    get_chunk_consensus_world_group,
+    sync_chunk_step_decision,
+)
 from vllm_omni.diffusion.worker.input_batch import InputBatch, scatter_latents
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.diffusion.worker.stage_payload import DiffusionStagePayloadMixin
@@ -1496,8 +1500,6 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         states: list[StepRequestState],
         input_batch: InputBatch,
         interrupted: bool = False,
-        *,
-        failed_request_ids: Collection[str] = (),
     ) -> None:
         """Step-after update: clear cached state for completed request."""
         if isinstance(input_batch.latents, list):
@@ -1516,15 +1518,12 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         self.input_batch = input_batch
         scatter_latents(states, input_batch)
 
-        # Include per-request errors tracked in failed_request_ids or already removed from state_cache.
+        # Include per-request errors, whose cache entries were already removed.
         self.release_step_requests(
             [
                 state.request_id
                 for state in states
-                if interrupted
-                or state.request_denoise_completed
-                or state.request_id in failed_request_ids
-                or state.request_id not in self.state_cache
+                if interrupted or state.request_denoise_completed or state.request_id not in self.state_cache
             ]
         )
 
@@ -1633,7 +1632,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                 in_diffusion_kv_memory_profile=in_diffusion_kv_memory_profile,
             )
             if self._groups_chunk_steps(scheduler_output):
-                return self._execute_grouped_chunk(scheduler_output, run_step)
+                return self._execute_grouped_chunk(scheduler_output, partial(run_step, agree_grouped_step=True))
             return run_step(scheduler_output)
         except Exception:
             self.release_step_requests(scheduler_output.scheduled_request_ids)
@@ -1736,10 +1735,12 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         *,
         record_output_peak_memory: bool,
         in_diffusion_kv_memory_profile: bool = False,
+        agree_grouped_step: bool = False,
     ) -> BatchRunnerOutput:
         """Run the denoise step after metadata admission and row installation."""
 
         use_hsdp = self.od_config.parallel_config.use_hsdp
+        world_group = get_chunk_consensus_world_group() if agree_grouped_step else None
         grad_context = torch.no_grad() if use_hsdp else torch.inference_mode()
         with grad_context:
             pipeline = self.pipeline
@@ -1762,7 +1763,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             )
             if input_batch is None:
                 return BatchRunnerOutput.from_list(runner_output_list)
-            failed_request_ids: set[str] = set()
+            popped_failed_states: list[StepRequestState] = []
             attn_metadata: dict[str, Any] = {}
 
             kv_backend = getattr(self, "diffusion_kv_backend", None)
@@ -1802,6 +1803,8 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
 
                 pipeline_interrupted = getattr(pipeline, "interrupt", False)
                 if noise_pred is None and pipeline_interrupted:
+                    if world_group is not None:
+                        sync_chunk_step_decision(world_group, local_proceed=False, local_failed=True)
                     for state in states:
                         runner_output_list.append(
                             RunnerOutput(
@@ -1821,6 +1824,8 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                     for req_idx, req in enumerate(states):
                         if req.latents is None:
                             raise RuntimeError(f"Stepwise request {req.request_id} has no latent state.")
+                        should_decode = False
+                        scheduler_exc: Exception | None = None
                         try:
                             if sample_results is not None:
                                 error = sample_results[req.request_id]
@@ -1838,7 +1843,29 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                                 should_decode = req.chunk_denoise_completed or req.request_denoise_completed
                             else:
                                 should_decode = req.denoise_completed
+                        except Exception as exc:
+                            scheduler_exc = exc
 
+                        if world_group is not None:
+                            any_decode, any_skip_decode, any_scheduler_failed = sync_chunk_step_decision(
+                                world_group,
+                                local_proceed=scheduler_exc is None and should_decode,
+                                local_failed=scheduler_exc is not None,
+                            )
+                            if any_scheduler_failed:
+                                if scheduler_exc is None:
+                                    runner_output_list.append(
+                                        RunnerOutput(request_id=req.request_id, step_index=req.step_index)
+                                    )
+                                    continue
+                            elif any_decode and any_skip_decode:
+                                scheduler_exc = RuntimeError(
+                                    f"Stepwise chunk decode diverged across ranks for request {req.request_id}"
+                                )
+
+                        try:
+                            if scheduler_exc is not None:
+                                raise scheduler_exc
                             streaming_media_duration = 0.0
                             streaming_next_media_duration = 0.0
                             if should_decode:
@@ -1884,7 +1911,9 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                                 )
                             )
                         except Exception as per_req_exc:
-                            failed_request_ids.add(req.request_id)
+                            popped_state = self.state_cache.pop(req.request_id, None)
+                            if popped_state is not None:
+                                popped_failed_states.append(popped_state)
                             logger.error(
                                 "Stepwise per-request error for %s: %s",
                                 req.request_id,
@@ -1900,6 +1929,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                                 )
                             )
 
+                try:
                     if isinstance(noise_pred, list):
                         expected = len(states)
                         if len(noise_pred) != expected:
@@ -1907,30 +1937,57 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                                 f"Stepwise noise_pred list has {len(noise_pred)} entries, expected {expected}."
                             )
                     # Tensor rows are validated by ``split_rows`` above.
-                if is_primary and record_output_peak_memory:
-                    batch_peak_memory_mb = self._sample_peak_memory_mb()
-                    states_by_id = {state.request_id: state for state in states}
-                    for state in states:
-                        state.peak_memory_mb = max(state.peak_memory_mb, batch_peak_memory_mb)
-                    for runner_output in runner_output_list:
-                        if runner_output.result is None:
-                            continue
-                        matched_state = states_by_id.get(runner_output.request_id)
-                        if matched_state is None:
-                            continue
-                        runner_output.result.peak_memory_mb = max(
-                            runner_output.result.peak_memory_mb,
-                            matched_state.peak_memory_mb,
-                        )
+                    if is_primary and record_output_peak_memory:
+                        batch_peak_memory_mb = self._sample_peak_memory_mb()
+                        states_by_id = {state.request_id: state for state in states}
+                        for state in states:
+                            state.peak_memory_mb = max(state.peak_memory_mb, batch_peak_memory_mb)
+                        for runner_output in runner_output_list:
+                            if runner_output.result is None:
+                                continue
+                            matched_state = states_by_id.get(runner_output.request_id)
+                            if matched_state is None:
+                                continue
+                            runner_output.result.peak_memory_mb = max(
+                                runner_output.result.peak_memory_mb,
+                                matched_state.peak_memory_mb,
+                            )
 
-                terminal_request_ids = [
-                    runner_output.request_id for runner_output in runner_output_list if runner_output.finished
-                ]
-                self._update_states_after(
-                    states, input_batch, pipeline_interrupted, failed_request_ids=failed_request_ids
-                )
-                if self.od_config.diffusion_kv_mode is DiffusionKVCacheMode.PAGED_SCHEDULER and terminal_request_ids:
-                    self.remove_diffusion_kv_requests(terminal_request_ids)
+                    terminal_request_ids = [
+                        runner_output.request_id for runner_output in runner_output_list if runner_output.finished
+                    ]
+                    self._update_states_after(states, input_batch, pipeline_interrupted)
+                    if popped_failed_states:
+                        release = getattr(pipeline, "release_step_request", None)
+                        if callable(release):
+                            while popped_failed_states:
+                                release(popped_failed_states.pop())
+                        else:
+                            popped_failed_states.clear()
+                    if (
+                        self.od_config.diffusion_kv_mode is DiffusionKVCacheMode.PAGED_SCHEDULER
+                        and terminal_request_ids
+                    ):
+                        self.remove_diffusion_kv_requests(terminal_request_ids)
+                except Exception as post_step_exc:
+                    if world_group is None:
+                        raise
+                    for failed_state in popped_failed_states:
+                        self.state_cache[failed_state.request_id] = failed_state
+                    state = states[0]
+                    logger.error(
+                        "Stepwise post-step update failed for %s: %s", state.request_id, post_step_exc, exc_info=True
+                    )
+                    return BatchRunnerOutput.from_list(
+                        [
+                            RunnerOutput(
+                                request_id=state.request_id,
+                                step_index=state.step_index,
+                                finished=True,
+                                result=DiffusionOutput.from_exception(post_step_exc),
+                            )
+                        ]
+                    )
 
                 return BatchRunnerOutput.from_list(runner_output_list)
 

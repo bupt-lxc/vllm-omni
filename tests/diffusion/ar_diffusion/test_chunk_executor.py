@@ -5,6 +5,7 @@
 import multiprocessing as mp
 from datetime import timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -97,15 +98,45 @@ def test_chunk_budget_exhaustion_releases_request_through_callback():
     assert member.result is not None and member.result.error == "Chunk did not complete within 2 denoise steps"
 
 
+def test_chunk_normalizes_and_releases_a_local_empty_error():
+    error = DiffusionOutput(error="", error_status_code=422, error_type="EmptyError")
+    member = RunnerOutput(
+        request_id="a",
+        result=error,
+        wait_for_interaction=StepWait(),
+        streaming_media_duration=1.0,
+        streaming_next_media_duration=2.0,
+    )
+    output = BatchRunnerOutput.from_list([member])
+    released: list[str] = []
+
+    result = advance_chunk("a", {}, output, _NoAdvance(), previous_step=0, release_request=released.append)
+
+    assert released == ["a"]
+    assert result.get_request_output("a") is member
+    assert member.finished and member.result is error
+    assert error.error == "Stepwise chunk execution failed"
+    assert error.error_status_code == 422
+    assert error.error_type == "EmptyError"
+    assert member.wait_for_interaction is None
+    assert member.streaming_media_duration == member.streaming_next_media_duration == 0.0
+
+
 def _assert_chunk_step_consensus(
-    rank: int, *, failed_rank: int | None = None, fail_on_advance: bool = False, diverged: bool = False
+    rank: int,
+    *,
+    failed_rank: int | None = None,
+    fail_on_advance: bool = False,
+    diverged: bool = False,
+    error_message: str = "invalid chunk input",
 ) -> None:
     state = StepRequestState("a", OmniDiffusionSamplingParams(), chunk_num_steps=4, step_in_chunk=1)
     states = {"a": state}
     released: list[str] = []
     stepper = _ChunkStepper(state)
+    error_type = "UnprocessableEntityError" if error_message else "EmptyError"
     local_error = (
-        DiffusionOutput(error="invalid chunk input", error_status_code=422, error_type="UnprocessableEntityError")
+        DiffusionOutput(error=error_message, error_status_code=422, error_type=error_type)
         if rank == failed_rank
         else None
     )
@@ -152,14 +183,40 @@ def _assert_chunk_step_consensus(
         assert member.wait_for_interaction is None
         assert member.streaming_media_duration == member.streaming_next_media_duration == 0.0
     else:
-        expected = "invalid chunk input"
+        expected = f"Stepwise chunk execution failed on rank {failed_rank}"
         if rank == failed_rank:
             assert member.result is local_error
-        else:
-            expected = f"Stepwise chunk execution failed on rank {failed_rank}: {expected}"
+            expected = error_message or expected
+        elif error_message:
+            expected = f"{expected}: {error_message}"
         assert member.result.error == expected
         assert member.result.error_status_code == 422
-        assert member.result.error_type == "UnprocessableEntityError"
+        assert member.result.error_type == error_type
+
+
+def _assert_chunk_budget_consensus(rank: int) -> None:
+    state = StepRequestState("a", OmniDiffusionSamplingParams(), chunk_num_steps=2 if rank == 1 else 4)
+    states = {"a": state}
+    released: list[str] = []
+    output = BatchRunnerOutput.from_list([RunnerOutput(request_id="a", step_index=0)])
+    advance = _ChunkStepper(state, stuck=rank == 1)
+
+    with patch.object(torch.distributed, "all_gather_object", wraps=torch.distributed.all_gather_object) as gather:
+
+        def release(request_id: str) -> None:
+            gather.assert_called_once()
+            released.append(request_id)
+            assert states.pop(request_id) is state
+
+        result = advance_chunk("a", states, output, advance, previous_step=0, release_request=release)
+
+    assert advance.calls == [0]
+    assert not states
+    assert released == ["a"]
+    member = result.get_request_output("a")
+    assert member is not None and member.finished and member.result is not None
+    expected = "Chunk did not complete within 2 denoise steps"
+    assert member.result.error == (f"Stepwise chunk execution failed on rank 1: {expected}" if rank == 0 else expected)
 
 
 def _chunk_consensus_worker(rank: int, rendezvous: str) -> None:
@@ -172,9 +229,11 @@ def _chunk_consensus_worker(rank: int, rendezvous: str) -> None:
         setattr(world_group, "device_group", object())
         _assert_chunk_step_consensus(rank, failed_rank=1)
         _assert_chunk_step_consensus(rank, failed_rank=0)
+        _assert_chunk_step_consensus(rank, failed_rank=0, error_message="")
         _assert_chunk_step_consensus(rank, failed_rank=1, fail_on_advance=True)
         _assert_chunk_step_consensus(rank, diverged=True)
         _assert_chunk_step_consensus(rank)
+        _assert_chunk_budget_consensus(rank)
     finally:
         parallel_state._WORLD = None
         torch.distributed.destroy_process_group()

@@ -678,6 +678,15 @@ class _GroupedChunkRunner(DiffusionModelRunner):
     _chunk_step_grouping = True
 
 
+class _PostStepFailureChunkRunner(_GroupedChunkRunner):
+    def _update_states_after(
+        self, states: list[StepRequestState], input_batch: InputBatch, interrupted: bool = False
+    ) -> None:
+        if states[0].request_id == "req-1" and states[0].chunk_index == 1:
+            raise RuntimeError("post-step OOM")
+        super()._update_states_after(states, input_batch, interrupted)
+
+
 class _RankFailureChunkPipeline(_ThreeStepChunkPipeline):
     supports_chunk_step_grouping = True
 
@@ -703,37 +712,43 @@ class _RankFailureChunkPipeline(_ThreeStepChunkPipeline):
         return torch.ones_like(input_batch.latents)
 
     def step_scheduler(self, state: StepRequestState, noise_pred: torch.Tensor | None, **kwargs) -> None:
-        if (
-            self.rank == 1
-            and state.request_id == "req-1"
-            and self.failure_stage == "scheduler"
-            and state.step_index == 0
-        ):
-            raise RuntimeError("scheduler failure")
+        if self.rank == 1 and state.request_id == "req-1":
+            if state.step_in_chunk == {"scheduler": 0, "final_scheduler": 2}.get(self.failure_stage):
+                raise RuntimeError(f"{self.failure_stage} failure")
+            if self.failure_stage == "decode_diverged" and state.step_in_chunk == 2:
+                return
         super().step_scheduler(state, noise_pred, **kwargs)
 
     def post_decode(self, state: StepRequestState, **kwargs) -> DiffusionOutput:
         if self.rank == 1 and state.request_id == "req-1" and self.failure_stage == "decode":
             raise RuntimeError("decode failure")
+        if self.failure_stage in {"final_scheduler", "post_step", "decode_diverged"}:
+            world_group = parallel_state.get_world_group()
+            decoded_ranks = torch.ones(1, dtype=torch.int32, device="cpu")
+            torch.distributed.all_reduce(decoded_ranks, group=world_group.cpu_group)
+            assert decoded_ranks.item() == world_group.world_size
         return super().post_decode(state, **kwargs)
 
     def release_step_request(self, state: StepRequestState) -> None:
+        state.latents = None
         self.released.append(state.request_id)
 
 
 def _assert_grouped_chunk_failure_and_recovery(rank: int, device: torch.device, failure_stage: str) -> None:
     pipeline = _RankFailureChunkPipeline(rank, device, failure_stage)
-    runner = _make_runner(runner_cls=_GroupedChunkRunner)
+    runner_cls = _PostStepFailureChunkRunner if failure_stage == "post_step" and rank == 1 else _GroupedChunkRunner
+    runner = _make_runner(runner_cls=runner_cls)
     runner.device = device
     runner.od_config.streaming_output = True
     runner.pipeline = pipeline
 
     output = runner.execute_stepwise(_make_scheduler_output(_make_step_request(6))).get_request_output("req-1")
-    if failure_stage == "decode":
+    if failure_stage != "scheduler":
         assert output is not None and not output.finished and output.result is None
         assert pipeline.denoise_calls == 2
         output = runner.execute_stepwise(_make_cached_scheduler_output()).get_request_output("req-1")
-        assert pipeline.decode_calls == (1 if rank == 0 else 0)
+        expected_decode_calls = int(failure_stage == "post_step" or (failure_stage == "decode" and rank == 0))
+        assert pipeline.decode_calls == expected_decode_calls
         assert pipeline.denoise_calls == 3
     else:
         assert pipeline.denoise_calls == 1
@@ -741,10 +756,13 @@ def _assert_grouped_chunk_failure_and_recovery(rank: int, device: torch.device, 
 
     assert output is not None and output.finished and output.result is not None
     assert output.result.output is None
-    local_error = f"{failure_stage} failure"
-    assert output.result.error == (
-        f"Stepwise chunk execution failed on rank 1: {local_error}" if rank == 0 else local_error
-    )
+    if failure_stage == "decode_diverged":
+        assert output.result.error == "Stepwise chunk decode diverged across ranks for request req-1"
+    else:
+        local_error = "post-step OOM" if failure_stage == "post_step" else f"{failure_stage} failure"
+        assert output.result.error == (
+            f"Stepwise chunk execution failed on rank 1: {local_error}" if rank == 0 else local_error
+        )
     assert not runner.state_cache
     assert runner.input_batch is None
     assert pipeline.released == ["req-1"]
@@ -816,7 +834,7 @@ def _run_grouped_chunk_workers(rendezvous: str, failure_stage: str, *, use_ulyss
 
 
 @pytest.mark.cpu
-@pytest.mark.parametrize("failure_stage", ["scheduler", "decode"])
+@pytest.mark.parametrize("failure_stage", ["scheduler", "decode", "final_scheduler", "post_step", "decode_diverged"])
 def test_grouped_chunk_failure_and_recovery_with_gloo(tmp_path: Path, failure_stage: str):
     if not torch.distributed.is_available() or not torch.distributed.is_gloo_available():
         pytest.skip("Test requires Gloo")
@@ -1380,6 +1398,37 @@ class TestRunner:
         assert failed.result is not None and "boom mid chunk" in failed.result.error
         assert runner.pipeline.denoise_calls == 2 and runner.pipeline.decode_calls == 0
         assert "req-1" not in runner.state_cache
+
+    def test_step_failure_releases_after_other_requests_decode(self, monkeypatch):
+        class _SingleStepBatchPipeline(_RankFailureChunkPipeline):
+            def prepare_encode(self, state: StepRequestState, **kwargs) -> StepRequestState:
+                state = super().prepare_encode(state, **kwargs)
+                state.timesteps = [torch.tensor(1)]
+                state.chunk_num_steps = 1
+                state.total_chunks = 1
+                return state
+
+            def release_step_request(self, state: StepRequestState) -> None:
+                assert self.decode_calls == 1
+                super().release_step_request(state)
+
+        runner = _make_runner()
+        pipeline = _SingleStepBatchPipeline(1, runner.device, "scheduler")
+        runner.pipeline = pipeline
+        monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
+        wave = _make_batch_scheduler_output([_make_engine_request("req-1", 1), _make_engine_request("other", 1)])
+
+        output = runner.execute_stepwise(wave)
+
+        failed = output.get_request_output("req-1")
+        assert failed is not None and failed.finished and failed.result is not None
+        assert failed.result.error == "scheduler failure"
+        completed = output.get_request_output("other")
+        assert completed is not None and completed.finished and completed.result is not None
+        assert completed.result.error is None
+        assert pipeline.released == ["other", "req-1"]
+        assert not runner.state_cache
+        assert runner.input_batch is None
 
     @pytest.mark.parametrize(
         "diffusion_kv_mode", [DiffusionKVCacheMode.DENSE_LEGACY, DiffusionKVCacheMode.PAGED_SCHEDULER]

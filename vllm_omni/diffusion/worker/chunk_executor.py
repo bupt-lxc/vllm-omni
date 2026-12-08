@@ -27,7 +27,7 @@ def _chunk_step_pending(
     return member is not None and not member.finished and member.result is None and request_id in states
 
 
-def _get_consensus_world_group() -> GroupCoordinator | None:
+def get_chunk_consensus_world_group() -> GroupCoordinator | None:
     """Return the diffusion world group for host control-plane voting, or ``None`` for single-rank runs."""
     if not torch.distributed.is_initialized() or torch.distributed.get_world_size() <= 1:
         return None
@@ -43,20 +43,22 @@ def _get_consensus_world_group() -> GroupCoordinator | None:
     return world_group
 
 
-def _sync_chunk_step_decision(
+def sync_chunk_step_decision(
     world_group: GroupCoordinator | None,
     *,
-    local_continue: bool,
+    local_proceed: bool,
     local_failed: bool,
 ) -> tuple[bool, bool, bool]:
-    """Agree across all world ranks on whether to continue, stop, or fail the grouped chunk."""
-    if world_group is None:
-        return local_continue, not local_continue, local_failed
+    """Agree across all world ranks on whether to proceed, stop, or fail a grouped chunk step.
 
-    # Vote on the Gloo CPU group so host control state does not trigger device
-    # allocations or synchronize queued device work on every grouped step.
+    Votes over ``world_group.cpu_group`` so host control state does not allocate
+    device tensors or synchronize queued device work on each grouped step.
+    """
+    if world_group is None:
+        return local_proceed, not local_proceed, local_failed
+
     flags = torch.tensor(
-        [int(local_continue), int(not local_continue), int(local_failed)], dtype=torch.int32, device="cpu"
+        [int(local_proceed), int(not local_proceed), int(local_failed)], dtype=torch.int32, device="cpu"
     )
     torch.distributed.all_reduce(flags, op=torch.distributed.ReduceOp.MAX, group=world_group.cpu_group)
     return bool(flags[0].item()), bool(flags[1].item()), bool(flags[2].item())
@@ -137,7 +139,7 @@ def advance_chunk(
         else:
             states.pop(req_id, None)
 
-    world_group = _get_consensus_world_group()
+    world_group = get_chunk_consensus_world_group()
     plan: ChunkStepPlan | None = None
     calls = 1
     while True:
@@ -158,7 +160,6 @@ def advance_chunk(
                 if not reached_penultimate:
                     if calls >= plan.num_slots:
                         local_failed = True
-                        _release(request_id)
                         output = _fail_request_output(
                             output,
                             request_id,
@@ -169,8 +170,8 @@ def advance_chunk(
                         local_continue = True
                         next_previous_step = state.step_in_chunk
 
-        any_continue, any_stop, any_failed = _sync_chunk_step_decision(
-            world_group, local_continue=local_continue, local_failed=local_failed
+        any_continue, any_stop, any_failed = sync_chunk_step_decision(
+            world_group, local_proceed=local_continue, local_failed=local_failed
         )
         if any_continue and not any_stop and not any_failed:
             previous_step = next_previous_step
@@ -178,16 +179,21 @@ def advance_chunk(
             output = advance()
             continue
         if any_failed:
+            peer_error = None
             if world_group is not None:
                 peer_error = _gather_peer_error(world_group, local_failed=local_failed, member=member)
-                if not local_failed:
-                    _release(request_id)
-                    output = _fail_request_output(output, request_id, peer_error)
-                else:
-                    if request_id in states:
-                        _release(request_id)
-                    if member is not None and not member.finished:
-                        member.finished = True
+            if local_failed:
+                assert member is not None and member.result is not None
+                error_output = member.result
+                if not error_output.error:
+                    error_output.error = "Stepwise chunk execution failed"
+                    if world_group is not None:
+                        error_output.error = f"Stepwise chunk execution failed on rank {world_group.rank_in_group}"
+            else:
+                assert peer_error is not None
+                error_output = peer_error
+            _release(request_id)
+            output = _fail_request_output(output, request_id, error_output)
             break
         if any_continue and any_stop:
             _release(request_id)
