@@ -122,6 +122,25 @@ def test_chunk_normalizes_and_releases_a_local_empty_error():
     assert member.streaming_media_duration == member.streaming_next_media_duration == 0.0
 
 
+def test_chunk_release_failure_preserves_the_request_error():
+    error = DiffusionOutput(error="invalid input", error_status_code=422, error_type="UnprocessableEntityError")
+    member = RunnerOutput(request_id="a", result=error, wait_for_interaction=StepWait())
+    output = BatchRunnerOutput.from_list([member])
+
+    def release(request_id: str) -> None:
+        assert request_id == "a"
+        assert member.finished and member.wait_for_interaction is None
+        raise RuntimeError("release hook failed")
+
+    result = advance_chunk("a", {}, output, _NoAdvance(), previous_step=0, release_request=release)
+
+    assert result.get_request_output("a") is member
+    assert member.finished and member.result is error
+    assert error.error == "invalid input; cleanup failed: release hook failed"
+    assert error.error_status_code == 422
+    assert error.error_type == "UnprocessableEntityError"
+
+
 def _assert_chunk_step_consensus(
     rank: int,
     *,

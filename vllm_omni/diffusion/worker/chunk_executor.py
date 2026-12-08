@@ -8,6 +8,7 @@ from collections.abc import Callable, MutableMapping
 from typing import TYPE_CHECKING
 
 import torch
+from vllm.logger import init_logger
 
 from vllm_omni.diffusion.data import DiffusionOutput
 from vllm_omni.diffusion.distributed.member_batch import ChunkStepPlan, planned_task
@@ -15,6 +16,8 @@ from vllm_omni.diffusion.worker.utils import BatchRunnerOutput, RunnerOutput, St
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.distributed.group_coordinator import GroupCoordinator
+
+logger = init_logger(__name__)
 
 
 def _chunk_step_pending(
@@ -192,15 +195,20 @@ def advance_chunk(
             else:
                 assert peer_error is not None
                 error_output = peer_error
-            _release(request_id)
-            output = _fail_request_output(output, request_id, error_output)
-            break
-        if any_continue and any_stop:
-            _release(request_id)
-            output = _fail_request_output(
-                output,
-                request_id,
-                DiffusionOutput(error=f"Stepwise chunk execution diverged across ranks for request {request_id}"),
+        elif any_continue and any_stop:
+            error_output = DiffusionOutput(
+                error=f"Stepwise chunk execution diverged across ranks for request {request_id}"
             )
+        else:
+            break
+
+        output = _fail_request_output(output, request_id, error_output)
+        try:
+            _release(request_id)
+        except Exception as cleanup_exc:
+            logger.error(
+                "Failed to release stepwise request %s after chunk failure: %s", request_id, cleanup_exc, exc_info=True
+            )
+            error_output.error = f"{error_output.error}; cleanup failed: {cleanup_exc}"
         break
     return output

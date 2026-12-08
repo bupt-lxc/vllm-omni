@@ -39,6 +39,7 @@ from vllm_omni.diffusion.distributed.parallel_state import (
 )
 from vllm_omni.diffusion.executor.multiproc_executor import MultiprocDiffusionExecutor
 from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
+from vllm_omni.diffusion.interaction.coordinator import InteractionCoordinator
 from vllm_omni.diffusion.interaction.mixin import InteractionMixin
 from vllm_omni.diffusion.interaction.types import (
     ChunkMediaSpec,
@@ -687,6 +688,13 @@ class _PostStepFailureChunkRunner(_GroupedChunkRunner):
         super()._update_states_after(states, input_batch, interrupted)
 
 
+class _StagePayloadChunkRunner(_GroupedChunkRunner):
+    def _maybe_send_stage_payload(self, reqs: list[OmniDiffusionRequest], outputs: list[DiffusionOutput]) -> None:
+        request_id = reqs[0].request_id
+        received = parallel_state.get_world_group().broadcast_object(request_id)
+        assert received == request_id
+
+
 class _RankFailureChunkPipeline(_ThreeStepChunkPipeline):
     supports_chunk_step_grouping = True
 
@@ -695,59 +703,126 @@ class _RankFailureChunkPipeline(_ThreeStepChunkPipeline):
         self.rank = rank
         self.device = device
         self.failure_stage = failure_stage
+        self.interrupt = False
         self.released: list[str] = []
+        self.release_attempts: list[tuple[str, int]] = []
         self.ulysses_pipeline = _DistributedStepPipeline("ulysses", device) if device.type != "cpu" else None
 
     def prepare_encode(self, state: StepRequestState, **kwargs) -> StepRequestState:
         state = super().prepare_encode(state, **kwargs)
         assert state.latents is not None
         state.latents = state.latents.to(self.device)
+        self.interrupt = False
+        if self.failure_stage == "stage_payload" and state.request_id == "req-1":
+            state.total_chunks = 1
         return state
 
-    def denoise_step(self, input_batch: InputBatch, **kwargs) -> torch.Tensor:
+    def denoise_step(
+        self, input_batch: InputBatch, *, states: list[StepRequestState] | None = None, **kwargs
+    ) -> torch.Tensor | None:
         self.denoise_calls += 1
         if self.ulysses_pipeline is not None:
             return self.ulysses_pipeline.denoise_step(input_batch, **kwargs)
         assert isinstance(input_batch.latents, torch.Tensor)
+        if self.failure_stage in {"denoise", "split_rows", "missing_latents"}:
+            torch.distributed.barrier(group=parallel_state.get_world_group().cpu_group)
+        state = states[0] if states else None
+        if self.rank == 1 and state is not None and state.request_id == "req-1" and state.step_in_chunk == 2:
+            if self.failure_stage == "interrupt":
+                self.interrupt = True
+                return None
+            if self.failure_stage == "denoise":
+                raise RuntimeError("denoise failure")
+            if self.failure_stage == "split_rows":
+                return input_batch.latents[:0]
+            if self.failure_stage == "missing_latents":
+                state.latents = None
         return torch.ones_like(input_batch.latents)
 
     def step_scheduler(self, state: StepRequestState, noise_pred: torch.Tensor | None, **kwargs) -> None:
         if self.rank == 1 and state.request_id == "req-1":
-            if state.step_in_chunk == {"scheduler": 0, "final_scheduler": 2}.get(self.failure_stage):
+            if state.step_in_chunk == {"scheduler": 0, "final_scheduler": 2, "release_hook": 0}.get(self.failure_stage):
                 raise RuntimeError(f"{self.failure_stage} failure")
             if self.failure_stage == "decode_diverged" and state.step_in_chunk == 2:
                 return
         super().step_scheduler(state, noise_pred, **kwargs)
 
-    def post_decode(self, state: StepRequestState, **kwargs) -> DiffusionOutput:
+    def post_decode(self, state: StepRequestState, **kwargs) -> DiffusionOutput | None:
         if self.rank == 1 and state.request_id == "req-1" and self.failure_stage == "decode":
             raise RuntimeError("decode failure")
-        if self.failure_stage in {"final_scheduler", "post_step", "decode_diverged"}:
+        if self.failure_stage in {"final_scheduler", "post_step", "decode_diverged", "interrupt"}:
             world_group = parallel_state.get_world_group()
             decoded_ranks = torch.ones(1, dtype=torch.int32, device="cpu")
             torch.distributed.all_reduce(decoded_ranks, group=world_group.cpu_group)
             assert decoded_ranks.item() == world_group.world_size
-        return super().post_decode(state, **kwargs)
+        result = super().post_decode(state, **kwargs)
+        if self.rank == 1 and self.failure_stage == "stage_payload" and state.request_id == "req-1":
+            return None
+        return result
 
     def release_step_request(self, state: StepRequestState) -> None:
+        self.release_attempts.append((state.request_id, id(state)))
+        if self.rank == 1 and self.failure_stage == "release_hook" and len(self.release_attempts) == 1:
+            raise RuntimeError("release hook failure")
         state.latents = None
         self.released.append(state.request_id)
 
 
+class _InteractiveRankFailureChunkPipeline(InteractionMixin, _RankFailureChunkPipeline):
+    def __init__(self, rank: int, device: torch.device, failure_stage: str) -> None:
+        super().__init__(rank, device, failure_stage)
+        self._interaction_coordinator = InteractionCoordinator({})
+        self.applied_boundaries: list[str] = []
+        self.prepared_chunks: list[tuple[str, int]] = []
+
+    def peek_chunk_media(self, state: StepRequestState) -> ChunkMediaSpec:
+        return ChunkMediaSpec(num_media_frames=1, fps=1.0, num_latent_frames=1)
+
+    def post_decode(self, state: StepRequestState, **kwargs) -> DiffusionOutput | None:
+        torch.distributed.barrier(group=parallel_state.get_world_group().cpu_group)
+        if self.rank == 1 and state.request_id == "req-1":
+            if self.failure_stage == "interactive_decode":
+                raise RuntimeError("interactive decode failure")
+            if self.failure_stage == "interactive_decode_error":
+                return DiffusionOutput(error="invalid decoded chunk", error_status_code=422, error_type="DecodeError")
+        return super().post_decode(state, **kwargs)
+
+    def apply_interaction_at_chunk_boundary(self, state: StepRequestState) -> None:
+        super().apply_interaction_at_chunk_boundary(state)
+        self.applied_boundaries.append(state.request_id)
+        if self.rank == 1 and state.request_id == "req-1" and self.failure_stage == "interaction_apply":
+            raise RuntimeError("interaction apply failure")
+
+    def prepare_next_chunk(self, state: StepRequestState) -> None:
+        torch.distributed.barrier(group=parallel_state.get_world_group().cpu_group)
+        self.prepared_chunks.append((state.request_id, state.chunk_index))
+
+
 def _assert_grouped_chunk_failure_and_recovery(rank: int, device: torch.device, failure_stage: str) -> None:
-    pipeline = _RankFailureChunkPipeline(rank, device, failure_stage)
-    runner_cls = _PostStepFailureChunkRunner if failure_stage == "post_step" and rank == 1 else _GroupedChunkRunner
+    interactive = failure_stage in {"interactive_decode", "interactive_decode_error", "interaction_apply"}
+    pipeline_cls = _InteractiveRankFailureChunkPipeline if interactive else _RankFailureChunkPipeline
+    pipeline = pipeline_cls(rank, device, failure_stage)
+    runner_cls: type[_GroupedChunkRunner] = _GroupedChunkRunner
+    if failure_stage == "post_step" and rank == 1:
+        runner_cls = _PostStepFailureChunkRunner
+    elif failure_stage == "stage_payload":
+        runner_cls = _StagePayloadChunkRunner
     runner = _make_runner(runner_cls=runner_cls)
     runner.device = device
     runner.od_config.streaming_output = True
     runner.pipeline = pipeline
+    if isinstance(pipeline, _InteractiveRankFailureChunkPipeline):
+        runner._interaction_coordinator = pipeline._interaction_coordinator
 
     output = runner.execute_stepwise(_make_scheduler_output(_make_step_request(6))).get_request_output("req-1")
-    if failure_stage != "scheduler":
+    if failure_stage not in {"scheduler", "release_hook"}:
         assert output is not None and not output.finished and output.result is None
         assert pipeline.denoise_calls == 2
         output = runner.execute_stepwise(_make_cached_scheduler_output()).get_request_output("req-1")
-        expected_decode_calls = int(failure_stage == "post_step" or (failure_stage == "decode" and rank == 0))
+        expected_decode_calls = int(
+            failure_stage in {"post_step", "interaction_apply", "stage_payload"}
+            or (failure_stage in {"decode", "interactive_decode", "interactive_decode_error"} and rank == 0)
+        )
         assert pipeline.decode_calls == expected_decode_calls
         assert pipeline.denoise_calls == 3
     else:
@@ -756,16 +831,33 @@ def _assert_grouped_chunk_failure_and_recovery(rank: int, device: torch.device, 
 
     assert output is not None and output.finished and output.result is not None
     assert output.result.output is None
-    if failure_stage == "decode_diverged":
-        assert output.result.error == "Stepwise chunk decode diverged across ranks for request req-1"
+    local_error = {
+        "decode_diverged": "Stepwise chunk decode diverged across ranks for request req-1",
+        "post_step": "post-step OOM",
+        "interactive_decode": "interactive decode failure",
+        "interactive_decode_error": "invalid decoded chunk",
+        "interaction_apply": "interaction apply failure",
+        "interrupt": "stepwise denoise interrupted",
+        "split_rows": "Batch requires 1 result rows, got shape (0,)",
+        "missing_latents": "Stepwise request req-1 has no latent state.",
+        "release_hook": "release hook failure",
+        "stage_payload": "Stepwise stage payload handoff diverged across ranks for request req-1",
+    }.get(failure_stage, f"{failure_stage} failure")
+    if rank == 0 and failure_stage not in {"decode_diverged", "stage_payload"}:
+        assert output.result.error == f"Stepwise chunk execution failed on rank 1: {local_error}"
     else:
-        local_error = "post-step OOM" if failure_stage == "post_step" else f"{failure_stage} failure"
-        assert output.result.error == (
-            f"Stepwise chunk execution failed on rank 1: {local_error}" if rank == 0 else local_error
-        )
+        assert output.result.error == local_error
+    if failure_stage == "interactive_decode_error":
+        assert output.result.error_status_code == 422 and output.result.error_type == "DecodeError"
     assert not runner.state_cache
     assert runner.input_batch is None
     assert pipeline.released == ["req-1"]
+    if failure_stage == "release_hook" and rank == 1:
+        first_attempt, retry = pipeline.release_attempts
+        assert first_attempt == retry
+    if isinstance(pipeline, _InteractiveRankFailureChunkPipeline):
+        assert pipeline.applied_boundaries == (["req-1"] if failure_stage == "interaction_apply" else [])
+        assert pipeline.prepared_chunks == [("req-1", 0)]
 
     denoise_calls = pipeline.denoise_calls
     recovery_id = "recovery"
@@ -787,6 +879,9 @@ def _assert_grouped_chunk_failure_and_recovery(rank: int, device: torch.device, 
     assert not runner.state_cache
     assert runner.input_batch is None
     assert pipeline.released == ["req-1", recovery_id]
+    if isinstance(pipeline, _InteractiveRankFailureChunkPipeline):
+        assert pipeline.applied_boundaries[-1:] == [recovery_id]
+        assert pipeline.prepared_chunks == [("req-1", 0), (recovery_id, 0), (recovery_id, 1)]
 
 
 def _grouped_chunk_worker(rank: int, rendezvous: str, failure_stage: str, use_ulysses: bool) -> None:
@@ -834,7 +929,25 @@ def _run_grouped_chunk_workers(rendezvous: str, failure_stage: str, *, use_ulyss
 
 
 @pytest.mark.cpu
-@pytest.mark.parametrize("failure_stage", ["scheduler", "decode", "final_scheduler", "post_step", "decode_diverged"])
+@pytest.mark.parametrize(
+    "failure_stage",
+    [
+        "scheduler",
+        "decode",
+        "final_scheduler",
+        "post_step",
+        "decode_diverged",
+        "interactive_decode",
+        "interactive_decode_error",
+        "interaction_apply",
+        "interrupt",
+        "denoise",
+        "split_rows",
+        "missing_latents",
+        "release_hook",
+        "stage_payload",
+    ],
+)
 def test_grouped_chunk_failure_and_recovery_with_gloo(tmp_path: Path, failure_stage: str):
     if not torch.distributed.is_available() or not torch.distributed.is_gloo_available():
         pytest.skip("Test requires Gloo")
@@ -1427,6 +1540,21 @@ class TestRunner:
         assert completed is not None and completed.finished and completed.result is not None
         assert completed.result.error is None
         assert pipeline.released == ["other", "req-1"]
+        assert not runner.state_cache
+        assert runner.input_batch is None
+
+    def test_step_failed_release_is_retried_without_grouping(self, monkeypatch):
+        runner = _make_runner()
+        pipeline = _RankFailureChunkPipeline(1, runner.device, "release_hook")
+        runner.pipeline = pipeline
+        monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
+
+        with pytest.raises(RuntimeError, match="release hook failure"):
+            runner.execute_stepwise(_make_scheduler_output(_make_step_request(6)))
+
+        first_attempt, retry = pipeline.release_attempts
+        assert first_attempt == retry
+        assert pipeline.released == ["req-1"]
         assert not runner.state_cache
         assert runner.input_batch is None
 
