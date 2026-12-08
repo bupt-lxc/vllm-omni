@@ -721,6 +721,9 @@ class _RankFailureChunkPipeline(_ThreeStepChunkPipeline):
         self.interrupt = False
         if self.failure_stage == "stage_payload" and state.request_id == "req-1":
             state.total_chunks = 1
+        if self.failure_stage == "one_step_client_error" and state.request_id == "req-1":
+            state.timesteps = [torch.tensor(1)]
+            state.chunk_num_steps = state.total_chunks = 1
         return state
 
     def denoise_step(
@@ -747,11 +750,11 @@ class _RankFailureChunkPipeline(_ThreeStepChunkPipeline):
 
     def step_scheduler(self, state: StepRequestState, noise_pred: torch.Tensor | None, **kwargs) -> None:
         if self.rank == 1 and state.request_id == "req-1":
-            if self.failure_stage in {"client_cleanup", "peer_post_step"} and state.step_in_chunk == 0:
-                raise OmniClientError("invalid chunk input", status_code=422, error_type="InvalidChunkError")
-            if state.step_in_chunk == {"scheduler": 0, "final_scheduler": 2, "release_hook": 0, "kv_cleanup": 0}.get(
-                self.failure_stage
+            if self.failure_stage in {"client_cleanup", "peer_post_step", "one_step_client_error", "kv_cleanup"} and (
+                state.step_in_chunk == 0
             ):
+                raise OmniClientError("invalid chunk input", status_code=422, error_type="InvalidChunkError")
+            if state.step_in_chunk == {"scheduler": 0, "final_scheduler": 2, "release_hook": 0}.get(self.failure_stage):
                 raise RuntimeError(f"{self.failure_stage} failure")
             if self.failure_stage == "decode_diverged" and state.step_in_chunk == 2:
                 return
@@ -843,7 +846,7 @@ def _assert_grouped_chunk_failure_and_recovery(rank: int, device: torch.device, 
     if isinstance(pipeline, _InteractiveRankFailureChunkPipeline):
         runner._interaction_coordinator = pipeline._interaction_coordinator
 
-    req = _make_step_request(6)
+    req = _make_step_request(1 if failure_stage == "one_step_client_error" else 6)
     if failure_stage == "decode_prep":
         req.sampling_params.streaming_buffer_seconds = 1.25
     wave = _make_scheduler_output(req)
@@ -853,19 +856,24 @@ def _assert_grouped_chunk_failure_and_recovery(rank: int, device: torch.device, 
         runner.remove_diffusion_kv_requests = remove_kv
         wave.scheduled_new_reqs[0].diffusion_kv_metadata = DiffusionKVMetadata("req-1", 1, ())
     if failure_stage == "kv_cleanup":
-        expected_error = "Failed to remove paged KV metadata for req-1 on another rank"
+        expected_cleanup_error = "Failed to remove paged KV metadata for req-1 on another rank"
+        expected_request_error = "invalid chunk input"
         if rank == 0:
-            expected_error = "paged KV cleanup failure"
-            remove_kv.side_effect = [RuntimeError(expected_error), None]
-        with pytest.raises(RuntimeError, match=expected_error):
+            expected_request_error = f"Stepwise chunk execution failed on rank 1: {expected_request_error}"
+            expected_cleanup_error = "paged KV cleanup failure"
+            remove_kv.side_effect = [RuntimeError(expected_cleanup_error), None]
+        with pytest.raises(OmniClientError) as exc_info:
             runner.execute_stepwise(wave)
+        assert exc_info.value.status_code == 422
+        assert exc_info.value.error_type == "InvalidChunkError"
+        assert str(exc_info.value) == f"{expected_request_error}; cleanup failed: {expected_cleanup_error}"
         assert remove_kv.call_args_list == [call(["req-1"])] * (2 if rank == 0 else 3)
         assert not runner.state_cache
         assert runner.input_batch is None
         return
 
     output = runner.execute_stepwise(wave).get_request_output("req-1")
-    if failure_stage not in {"scheduler", "release_hook", "client_cleanup", "peer_post_step"}:
+    if failure_stage not in {"scheduler", "release_hook", "client_cleanup", "peer_post_step", "one_step_client_error"}:
         assert output is not None and not output.finished and output.result is None
         assert pipeline.denoise_calls == 2
         output = runner.execute_stepwise(_make_cached_scheduler_output()).get_request_output("req-1")
@@ -885,6 +893,7 @@ def _assert_grouped_chunk_failure_and_recovery(rank: int, device: torch.device, 
         "decode_diverged": "Stepwise chunk decode diverged across ranks for request req-1",
         "post_step": "post-step OOM",
         "peer_post_step": "invalid chunk input",
+        "one_step_client_error": "invalid chunk input",
         "decode_prep": "decode preparation failure",
         "interactive_decode": "interactive decode failure",
         "interactive_decode_error": "invalid decoded chunk",
@@ -904,7 +913,7 @@ def _assert_grouped_chunk_failure_and_recovery(rank: int, device: torch.device, 
         assert output.result.error == local_error
     if failure_stage == "interactive_decode_error":
         assert output.result.error_status_code == 422 and output.result.error_type == "DecodeError"
-    if failure_stage in {"client_cleanup", "peer_post_step"}:
+    if failure_stage in {"client_cleanup", "peer_post_step", "one_step_client_error"}:
         assert output.result.error_status_code == 422 and output.result.error_type == "InvalidChunkError"
     if paged:
         remove_kv.assert_called_once_with(["req-1"])
@@ -999,6 +1008,7 @@ def _run_grouped_chunk_workers(rendezvous: str, failure_stage: str, *, use_ulyss
         "final_scheduler",
         "post_step",
         "peer_post_step",
+        "one_step_client_error",
         "decode_diverged",
         "decode_prep",
         "interactive_decode",
@@ -1681,9 +1691,13 @@ class TestRunner:
         wave.scheduled_new_reqs[0].diffusion_kv_metadata = DiffusionKVMetadata("req-1", 1, ())
         monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
 
-        with pytest.raises(RuntimeError, match="paged KV cleanup failure"):
+        with pytest.raises(RuntimeError) as exc_info:
             runner.execute_stepwise(wave)
 
+        assert (
+            str(exc_info.value)
+            == "Chunk did not complete within 2 denoise steps; cleanup failed: paged KV cleanup failure"
+        )
         assert cleanup.call_args_list == [call(["req-1"]), call(["req-1"])]
         assert pipeline.denoise_calls == 2
         assert not runner.state_cache

@@ -110,7 +110,7 @@ from vllm_omni.diffusion.worker.utils import (
     merge_stage_durations,
 )
 from vllm_omni.distributed.omni_connectors.kv_transfer_manager import OmniKVTransferManager
-from vllm_omni.errors import OmniClientError
+from vllm_omni.errors import DEFAULT_CLIENT_ERROR_TYPE, OmniClientError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.platforms import current_omni_platform
 
@@ -1744,6 +1744,17 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             release_request=_release_grouped_request,
         )
         if kv_cleanup_exc is not None:
+            member = output.get_request_output(request_id)
+            result = member.result if member is not None else None
+            if result is not None and result.error:
+                message = f"{result.error}; cleanup failed: {kv_cleanup_exc}"
+                if result.error_status_code is not None:
+                    raise OmniClientError(
+                        message,
+                        status_code=result.error_status_code,
+                        error_type=result.error_type or DEFAULT_CLIENT_ERROR_TYPE,
+                    ) from kv_cleanup_exc
+                raise RuntimeError(message) from kv_cleanup_exc
             raise kv_cleanup_exc
         return output
 
@@ -2106,6 +2117,8 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                             )
 
                 if world_group is not None and peer_failed:
+                    for runner_output in runner_output_list:
+                        runner_output.finished = True
                     return BatchRunnerOutput.from_list(runner_output_list)
 
                 try:
