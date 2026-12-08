@@ -741,6 +741,8 @@ class _RankFailureChunkPipeline(_ThreeStepChunkPipeline):
 
     def step_scheduler(self, state: StepRequestState, noise_pred: torch.Tensor | None, **kwargs) -> None:
         if self.rank == 1 and state.request_id == "req-1":
+            if self.failure_stage == "client_cleanup" and state.step_in_chunk == 0:
+                raise OmniClientError("invalid chunk input", status_code=422, error_type="InvalidChunkError")
             if state.step_in_chunk == {"scheduler": 0, "final_scheduler": 2, "release_hook": 0}.get(self.failure_stage):
                 raise RuntimeError(f"{self.failure_stage} failure")
             if self.failure_stage == "decode_diverged" and state.step_in_chunk == 2:
@@ -762,7 +764,10 @@ class _RankFailureChunkPipeline(_ThreeStepChunkPipeline):
 
     def release_step_request(self, state: StepRequestState) -> None:
         self.release_attempts.append((state.request_id, id(state)))
-        if self.rank == 1 and self.failure_stage == "release_hook" and len(self.release_attempts) == 1:
+        if self.rank == 1 and (
+            (self.failure_stage == "release_hook" and len(self.release_attempts) == 1)
+            or (self.failure_stage == "client_cleanup" and state.request_id == "req-1")
+        ):
             raise RuntimeError("release hook failure")
         state.latents = None
         self.released.append(state.request_id)
@@ -807,15 +812,23 @@ def _assert_grouped_chunk_failure_and_recovery(rank: int, device: torch.device, 
         runner_cls = _PostStepFailureChunkRunner
     elif failure_stage == "stage_payload":
         runner_cls = _StagePayloadChunkRunner
-    runner = _make_runner(runner_cls=runner_cls)
+    paged = failure_stage == "client_cleanup"
+    kv_mode = DiffusionKVCacheMode.PAGED_SCHEDULER if paged else DiffusionKVCacheMode.DENSE_LEGACY
+    runner = _make_runner(kv_mode, runner_cls=runner_cls)
     runner.device = device
     runner.od_config.streaming_output = True
     runner.pipeline = pipeline
     if isinstance(pipeline, _InteractiveRankFailureChunkPipeline):
         runner._interaction_coordinator = pipeline._interaction_coordinator
 
-    output = runner.execute_stepwise(_make_scheduler_output(_make_step_request(6))).get_request_output("req-1")
-    if failure_stage not in {"scheduler", "release_hook"}:
+    wave = _make_scheduler_output(_make_step_request(6))
+    if paged:
+        remove_kv = MagicMock()
+        runner.install_diffusion_kv_metadata = MagicMock()
+        runner.remove_diffusion_kv_requests = remove_kv
+        wave.scheduled_new_reqs[0].diffusion_kv_metadata = DiffusionKVMetadata("req-1", 1, ())
+    output = runner.execute_stepwise(wave).get_request_output("req-1")
+    if failure_stage not in {"scheduler", "release_hook", "client_cleanup"}:
         assert output is not None and not output.finished and output.result is None
         assert pipeline.denoise_calls == 2
         output = runner.execute_stepwise(_make_cached_scheduler_output()).get_request_output("req-1")
@@ -840,19 +853,26 @@ def _assert_grouped_chunk_failure_and_recovery(rank: int, device: torch.device, 
         "interrupt": "stepwise denoise interrupted",
         "split_rows": "Batch requires 1 result rows, got shape (0,)",
         "missing_latents": "Stepwise request req-1 has no latent state.",
-        "release_hook": "release hook failure",
+        "release_hook": "release_hook failure; cleanup failed: release hook failure",
+        "client_cleanup": "invalid chunk input; cleanup failed: release hook failure",
         "stage_payload": "Stepwise stage payload handoff diverged across ranks for request req-1",
     }.get(failure_stage, f"{failure_stage} failure")
     if rank == 0 and failure_stage not in {"decode_diverged", "stage_payload"}:
         assert output.result.error == f"Stepwise chunk execution failed on rank 1: {local_error}"
     else:
+        if paged:
+            local_error += "; cleanup failed: release hook failure"
         assert output.result.error == local_error
     if failure_stage == "interactive_decode_error":
         assert output.result.error_status_code == 422 and output.result.error_type == "DecodeError"
+    if paged:
+        assert output.result.error_status_code == 422 and output.result.error_type == "InvalidChunkError"
+        remove_kv.assert_called_once_with(["req-1"])
     assert not runner.state_cache
     assert runner.input_batch is None
-    assert pipeline.released == ["req-1"]
-    if failure_stage == "release_hook" and rank == 1:
+    released = [] if paged and rank == 1 else ["req-1"]
+    assert pipeline.released == released
+    if failure_stage in {"release_hook", "client_cleanup"} and rank == 1:
         first_attempt, retry = pipeline.release_attempts
         assert first_attempt == retry
     if isinstance(pipeline, _InteractiveRankFailureChunkPipeline):
@@ -865,6 +885,8 @@ def _assert_grouped_chunk_failure_and_recovery(rank: int, device: torch.device, 
         _make_scheduler_output(_make_step_request(6), request_id=recovery_id),
         *(_make_cached_scheduler_output(request_id=recovery_id, step_id=step) for step in range(1, 4)),
     ]
+    if paged:
+        recovery_waves[0].scheduled_new_reqs[0].diffusion_kv_metadata = DiffusionKVMetadata(recovery_id, 2, ())
     decoded_chunks = []
     for wave, expected_denoise_calls in zip(recovery_waves, (2, 3, 5, 6), strict=True):
         recovered = runner.execute_stepwise(wave).get_request_output(recovery_id)
@@ -878,7 +900,7 @@ def _assert_grouped_chunk_failure_and_recovery(rank: int, device: torch.device, 
     assert decoded_chunks == [0.0, 1.0]
     assert not runner.state_cache
     assert runner.input_batch is None
-    assert pipeline.released == ["req-1", recovery_id]
+    assert pipeline.released == [*released, recovery_id]
     if isinstance(pipeline, _InteractiveRankFailureChunkPipeline):
         assert pipeline.applied_boundaries[-1:] == [recovery_id]
         assert pipeline.prepared_chunks == [("req-1", 0), (recovery_id, 0), (recovery_id, 1)]
@@ -945,6 +967,7 @@ def _run_grouped_chunk_workers(rendezvous: str, failure_stage: str, *, use_ulyss
         "split_rows",
         "missing_latents",
         "release_hook",
+        "client_cleanup",
         "stage_payload",
     ],
 )
@@ -1559,12 +1582,22 @@ class TestRunner:
         assert runner.input_batch is None
 
     @pytest.mark.parametrize(
-        "diffusion_kv_mode", [DiffusionKVCacheMode.DENSE_LEGACY, DiffusionKVCacheMode.PAGED_SCHEDULER]
+        ("diffusion_kv_mode", "release_fails"),
+        [
+            (DiffusionKVCacheMode.DENSE_LEGACY, False),
+            (DiffusionKVCacheMode.PAGED_SCHEDULER, False),
+            (DiffusionKVCacheMode.PAGED_SCHEDULER, True),
+        ],
     )
-    def test_ar_runner_fails_a_chunk_that_never_advances(self, monkeypatch, mocker, diffusion_kv_mode):
+    def test_ar_runner_fails_a_chunk_that_never_advances(self, monkeypatch, mocker, diffusion_kv_mode, release_fails):
         pipeline = _ChunkedStepPipeline()
         monkeypatch.setattr(pipeline, "step_scheduler", lambda *args, **kwargs: None)
-        release = mocker.patch.object(pipeline, "release_step_request", create=True)
+        release = mocker.patch.object(
+            pipeline,
+            "release_step_request",
+            create=True,
+            side_effect=RuntimeError("release hook failure") if release_fails else None,
+        )
         runner = self._make_grouping_runner(pipeline, grouping=True)
         runner.od_config.diffusion_kv_mode = diffusion_kv_mode
         cleanup = mocker.patch.object(runner, "remove_diffusion_kv_requests")
@@ -1577,8 +1610,11 @@ class TestRunner:
         monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
         output = runner.execute_stepwise(scheduler_output)
         failed = output.get_request_output("req-1")
-        assert failed.finished
-        assert "within 2 denoise steps" in failed.result.error
+        assert failed is not None and failed.finished and failed.result is not None
+        expected_error = "Chunk did not complete within 2 denoise steps"
+        if release_fails:
+            expected_error += "; cleanup failed: release hook failure"
+        assert failed.result.error == expected_error
         assert pipeline.denoise_calls == 2
         assert "req-1" not in runner.state_cache
         assert runner.input_batch is None

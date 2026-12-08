@@ -1700,9 +1700,29 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         )
 
         def _release_grouped_request(req_id: str) -> None:
-            self.release_step_requests([req_id])
-            if self.od_config.diffusion_kv_mode is DiffusionKVCacheMode.PAGED_SCHEDULER:
-                self.remove_diffusion_kv_requests([req_id])
+            release_exc: Exception | None = None
+            try:
+                self.release_step_requests([req_id])
+            except Exception as exc:
+                release_exc = exc
+            finally:
+                batch = getattr(self, "input_batch", None)
+                if batch is not None and req_id in batch.request_ids:
+                    self.input_batch = None
+                if self.od_config.diffusion_kv_mode is DiffusionKVCacheMode.PAGED_SCHEDULER:
+                    try:
+                        self.remove_diffusion_kv_requests([req_id])
+                    except Exception as kv_exc:
+                        if release_exc is None:
+                            raise
+                        logger.error(
+                            "Failed to remove paged KV metadata for %s during cleanup: %s",
+                            req_id,
+                            kv_exc,
+                            exc_info=True,
+                        )
+            if release_exc is not None:
+                raise release_exc
 
         return advance_chunk(
             request_id,
@@ -1854,6 +1874,8 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             )
             if input_batch is None:
                 return BatchRunnerOutput.from_list(runner_output_list)
+            if world_group is not None:
+                assert len(states) == 1
             popped_failed_states: list[StepRequestState] = []
             attn_metadata: dict[str, Any] = {}
 
@@ -2116,6 +2138,19 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                     logger.error(
                         "Stepwise post-step update failed for %s: %s", state.request_id, post_step_exc, exc_info=True
                     )
+                    for existing in runner_output_list:
+                        if (
+                            existing.request_id == state.request_id
+                            and (result := existing.result) is not None
+                            and result.error is not None
+                        ):
+                            result.error = (
+                                f"{result.error}; cleanup failed: {post_step_exc}"
+                                if result.error
+                                else f"Stepwise post-step update failed: {post_step_exc}"
+                            )
+                            existing.finished = True
+                            return BatchRunnerOutput.from_list(runner_output_list)
                     return BatchRunnerOutput.from_list(
                         [
                             RunnerOutput(
