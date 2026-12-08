@@ -7,6 +7,7 @@ import pytest
 import torch
 from safetensors.torch import save_file
 from vllm.config import LoadConfig, set_current_vllm_config
+from vllm.model_executor.kernels.linear.scaled_mm import Fp8BlockScaledMMLinearKernel
 
 from tests.helpers.mark import hardware_test
 from vllm_omni.diffusion.config import set_current_diffusion_config
@@ -22,8 +23,8 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
 @pytest.fixture
 def runtime_config(tmp_path):
-    if not current_omni_platform.is_cuda() or not current_omni_platform.has_device_capability(90, device_id=0):
-        pytest.skip("PixelUMM block-FP8 execution requires Hopper or newer CUDA hardware")
+    if not current_omni_platform.is_cuda() or not current_omni_platform.has_device_capability(89, device_id=0):
+        pytest.skip("PixelUMM block-FP8 execution requires Ada Lovelace (SM 8.9) or newer CUDA hardware")
 
     options = OmniDiffusionConfig(model=str(tmp_path), dtype=torch.bfloat16, enforce_eager=True)
     config = create_diffusion_vllm_config(torch.device("cuda", 0), options)
@@ -35,7 +36,7 @@ def runtime_config(tmp_path):
         yield options
 
 
-@hardware_test(res={"cuda": ["H100", "H200", "B200"]}, num_cards=1)
+@hardware_test(res={"cuda": ["L4", "H100", "H200", "B200"]}, num_cards=1)
 @pytest.mark.parametrize("load_device", ["cuda", "cpu"], ids=["resident", "cpu-offload"])
 @torch.inference_mode()
 def test_mixed_decoder_stacking_and_fp8_execution(
@@ -93,6 +94,8 @@ def test_mixed_decoder_stacking_and_fp8_execution(
         torch.cat([source[f"decoder.layers.0.mlp.{part}_proj.fp8_scale"] for part in ("gate", "up")]),
     )
     quant_method = layer.attn.q_proj.quant_method
+    assert isinstance(quant_method.fp8_linear, Fp8BlockScaledMMLinearKernel)
+    assert not quant_method.use_marlin
     original_postprocess = quant_method.process_weights_after_loading
 
     def check_postprocess_device(module):

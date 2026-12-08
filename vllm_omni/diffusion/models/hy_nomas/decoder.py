@@ -27,6 +27,7 @@ import torch.distributed as dist
 from diffusers.models.autoencoders.vae import DecoderOutput
 from torch import nn
 from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear.scaled_mm import Fp8BlockScaledMMLinearKernel
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
@@ -50,12 +51,67 @@ from vllm_omni.diffusion.models.hy_nomas.decoder_kernels import apply_mrope, spl
 # Preserve checkpoint names, FP32 normalization, and absolute-frame decoder noise.
 
 
+logger = init_logger(__name__)
+
 TUBELET = (4, 16, 16)
 TUBE_DIM = TUBELET[0] * TUBELET[1] * TUBELET[2] * 3
 LATENT_CHANNELS = 32
 # A DCAE latent cell is (4, 32, 32) pixels: 1 tubelet in time, 2 x 2 in space.
 LATENT_TOKEN_GRID = 2
 _QK_CHUNK_INPUT_BYTES = 16 * 2**20
+
+
+def _ensure_block_fp8_kernel(method: Fp8LinearMethod) -> None:
+    """Ensure ``method`` uses a block-FP8 kernel, rescuing automatic weight-only fallback.
+
+    vLLM's CUDA block-FP8 table orders weight-only W8A16 kernels (such as Marlin and Humming)
+    ahead of Triton block-FP8. When automatic dispatch (or fallback from an unrelated backend)
+    selects a non-block kernel, re-select among ``Fp8BlockScaledMMLinearKernel`` candidates and
+    clear ``method.use_marlin`` so post-load processing follows the block-FP8 path. Explicit
+    requests for incompatible backends continue to raise ``ValueError``.
+    """
+    if isinstance(method.fp8_linear, Fp8BlockScaledMMLinearKernel):
+        return
+
+    from vllm.config import get_current_vllm_config_or_none
+    from vllm.model_executor.kernels.linear import (
+        _LINEAR_BACKEND_KERNEL_MAP,
+        _POSSIBLE_FP8_BLOCK_KERNELS,
+        choose_scaled_mm_linear_kernel,
+    )
+
+    vllm_config = get_current_vllm_config_or_none()
+    backend = "auto"
+    if vllm_config is not None:
+        overrides = vllm_config.kernel_config.linear_backend_per_quant
+        backend = (overrides or {}).get("fp8_block_w8a8") or vllm_config.kernel_config.linear_backend
+
+    previous_kernel = type(method.fp8_linear)
+    if backend != "auto" and previous_kernel in _LINEAR_BACKEND_KERNEL_MAP.get(backend, set()):
+        raise ValueError(f"PixelUMM requires block-FP8 compute, got {previous_kernel.__name__}")
+
+    block_kernels = {
+        platform: [kernel for kernel in kernels if issubclass(kernel, Fp8BlockScaledMMLinearKernel)]
+        for platform, kernels in _POSSIBLE_FP8_BLOCK_KERNELS.items()
+    }
+    try:
+        kernel_cls = choose_scaled_mm_linear_kernel(
+            config=method.fp8_linear.config, possible_kernels=block_kernels, quantization="fp8_block_w8a8"
+        )
+    except ValueError as exc:
+        raise ValueError(
+            f"PixelUMM requires block-FP8 compute, got {previous_kernel.__name__}; "
+            f"no supported block-FP8 kernel is available: {exc}"
+        ) from exc
+
+    logger.info_once(
+        "Overriding %s with block-FP8 kernel %s for PixelUMM",
+        previous_kernel.__name__,
+        kernel_cls.__name__,
+        scope="global",
+    )
+    method.fp8_linear = kernel_cls(method.fp8_linear.config)
+    method.use_marlin = False
 
 
 @dataclass(frozen=True)
@@ -651,8 +707,7 @@ class PixelUMMDecoder(nn.Module):
                 method = getattr(module, "quant_method", None)
                 if not isinstance(method, Fp8LinearMethod):
                     continue
-                if not isinstance(method.fp8_linear, Fp8BlockScaledMMLinearKernel):
-                    raise ValueError(f"PixelUMM requires block-FP8 compute, got {type(method.fp8_linear).__name__}")
+                _ensure_block_fp8_kernel(method)
                 module._quant_weight_postprocess_device = self.device
         self.temporal_window_latents = temporal_window_latents
         self.temporal_overlap_latents = temporal_overlap_latents
