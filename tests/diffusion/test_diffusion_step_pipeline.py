@@ -685,15 +685,25 @@ class _RankFailureChunkPipeline(_ThreeStepChunkPipeline):
         self.failure_stage = failure_stage
         self.released: list[str] = []
 
+    def denoise_step(self, batch, **kwargs):
+        torch.distributed.barrier(group=parallel_state.get_world_group().cpu_group)
+        return super().denoise_step(batch, **kwargs)
+
     def step_scheduler(self, state, noise_pred, **kwargs):
-        failure_step = 1 if self.failure_stage == "scheduler" else 2
+        failure_step = 0 if self.failure_stage == "scheduler" else 2
         if torch.distributed.get_rank() == 1 and state.request_id == "req-1" and state.step_in_chunk == failure_step:
-            raise RuntimeError(f"{self.failure_stage} failure")
+            if self.failure_stage == "scheduler":
+                raise OmniClientError("scheduler failure", status_code=422, error_type="InvalidChunkError")
+            if self.failure_stage == "final_scheduler":
+                raise RuntimeError("final_scheduler failure")
         super().step_scheduler(state, noise_pred, **kwargs)
 
     def post_decode(self, state, **kwargs):
         torch.distributed.barrier(group=parallel_state.get_world_group().cpu_group)
-        return super().post_decode(state, **kwargs)
+        result = super().post_decode(state, **kwargs)
+        if self.failure_stage == "post_decode" and torch.distributed.get_rank() == 1 and state.request_id == "req-1":
+            raise RuntimeError("post_decode failure")
+        return result
 
     def release_step_request(self, state: StepRequestState) -> None:
         self.released.append(state.request_id)
@@ -711,13 +721,17 @@ def _grouped_chunk_worker(rank: int, rendezvous: str, failure_stage: str) -> Non
             pipeline = runner.pipeline = _RankFailureChunkPipeline(failure_stage)
 
             failed = runner.execute_stepwise(_make_scheduler_output(_make_step_request(6)))["req-1"]
-            if failure_stage == "final_scheduler":
+            if failure_stage in {"final_scheduler", "post_decode"}:
                 assert failed is not None and not failed.finished and failed.result is None
                 failed = runner.execute_stepwise(_make_cached_scheduler_output())["req-1"]
             assert failed is not None and failed.finished and failed.result is not None
             prefix = "Stepwise chunk execution failed on rank 1: " if rank == 0 else ""
             assert failed.result.error == f"{prefix}{failure_stage} failure"
-            assert pipeline.decode_calls == 0
+            if failure_stage == "scheduler":
+                assert pipeline.denoise_calls == 1
+                assert failed.result.error_status_code == 422
+                assert failed.result.error_type == "InvalidChunkError"
+            assert pipeline.decode_calls == (1 if failure_stage == "post_decode" else 0)
             assert not runner.state_cache and runner.input_batch is None
             assert pipeline.released == ["req-1"]
 
@@ -739,7 +753,7 @@ def _grouped_chunk_worker(rank: int, rendezvous: str, failure_stage: str) -> Non
 
 
 @pytest.mark.cpu
-@pytest.mark.parametrize("failure_stage", ["scheduler", "final_scheduler"])
+@pytest.mark.parametrize("failure_stage", ["scheduler", "final_scheduler", "post_decode"])
 def test_grouped_chunk_failure_and_recovery_with_gloo(tmp_path: Path, failure_stage: str):
     if not torch.distributed.is_available() or not torch.distributed.is_gloo_available():
         pytest.skip("Test requires Gloo")

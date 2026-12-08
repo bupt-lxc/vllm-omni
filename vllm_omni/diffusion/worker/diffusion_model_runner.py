@@ -1761,6 +1761,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             states, input_batch, runner_output_list = self._prepare_batch_inputs(
                 states, new_request_ids, getattr(scheduler_output, "use_mixfusion", False)
             )
+            grouped_aborted = False
             if input_batch is None:
                 return BatchRunnerOutput.from_list(runner_output_list)
             attn_metadata: dict[str, Any] = {}
@@ -1861,6 +1862,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                                 local_failed=scheduler_exc is not None,
                             )
                             if any_scheduler_failed and scheduler_exc is None:
+                                grouped_aborted = True
                                 runner_output_list.append(
                                     RunnerOutput(request_id=req.request_id, step_index=req.step_index, finished=True)
                                 )
@@ -1875,6 +1877,8 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                                 raise scheduler_exc
                             if should_decode:
                                 result = pipeline.post_decode(req)
+                                if agree_grouped_step and result is not None and result.error is not None:
+                                    grouped_aborted = True
                                 if result is not None:
                                     result = self._prepare_output_for_transport(result, req.sampling)
                                     self._attach_stepwise_metadata(
@@ -1913,7 +1917,9 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                         except Exception as per_req_exc:
                             if world_group is not None and isinstance(per_req_exc, DiffusionRequestAbortedError):
                                 raise
-                            if world_group is None:
+                            if agree_grouped_step:
+                                grouped_aborted = True
+                            else:
                                 self.state_cache.pop(req.request_id, None)
                             logger.error(
                                 "Stepwise per-request error for %s: %s",
@@ -1930,6 +1936,8 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                                 )
                             )
 
+                    if agree_grouped_step and grouped_aborted:
+                        return BatchRunnerOutput.from_list(runner_output_list)
                     if isinstance(noise_pred, list):
                         expected = len(states)
                         if len(noise_pred) != expected:
@@ -1937,11 +1945,6 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                                 f"Stepwise noise_pred list has {len(noise_pred)} entries, expected {expected}."
                             )
                     # Tensor rows are validated by ``split_rows`` above.
-                if world_group is not None and any(
-                    (r.finished and r.result is None) or (r.result is not None and r.result.error is not None)
-                    for r in runner_output_list
-                ):
-                    return BatchRunnerOutput.from_list(runner_output_list)
                 if is_primary and record_output_peak_memory:
                     batch_peak_memory_mb = self._sample_peak_memory_mb()
                     states_by_id = {state.request_id: state for state in states}
