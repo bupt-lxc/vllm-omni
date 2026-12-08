@@ -269,10 +269,9 @@ cached request without admission or connector work. The final step runs in
 the next call, so the scheduler can process interactions before the chunk
 boundary. A one-step chunk finishes in its first call. In multi-rank
 execution, all world ranks agree over the CPU process group before
-chunk-boundary decode, interaction hooks, stage-payload handoff, and each
-continuation step; if any rank fails, diverges, or exhausts the chunk step
-budget, every rank stops before the next collective, retires the request state,
-and returns a terminal error output.
+chunk-boundary decode and each continuation step; if any rank fails, diverges,
+or exhausts the chunk step budget, every rank stops before the next collective,
+retires the request state, and returns a terminal error output.
 
 **Step mode is also the path for streaming diffusion output**. Enabling
 `streaming_output` turns on step execution if needed. Chunk-capable pipelines
