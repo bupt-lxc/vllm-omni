@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from vllm_omni.diffusion.distributed.group_coordinator import GroupCoordinator
 
 logger = init_logger(__name__)
+_STEP_KEY_SENTINEL = 1 << 62
 
 
 def _chunk_step_pending(
@@ -51,20 +52,33 @@ def sync_chunk_step_decision(
     *,
     local_proceed: bool,
     local_failed: bool,
+    step_key: tuple[int, int] | None = None,
 ) -> tuple[bool, bool, bool]:
     """Agree across all world ranks on whether to proceed, stop, or fail a grouped chunk step.
 
     Votes over ``world_group.cpu_group`` so host control state does not allocate
-    device tensors or synchronize queued device work on each grouped step.
+    device tensors or synchronize queued device work on each grouped step. When
+    ``step_key`` is provided on every rank, proceeding ranks also verify that
+    they agree on ``(chunk_index, step_in_chunk)`` in the same reduction.
     """
     if world_group is None:
         return local_proceed, not local_proceed, local_failed
 
-    flags = torch.tensor(
-        [int(local_proceed), int(not local_proceed), int(local_failed)], dtype=torch.int32, device="cpu"
-    )
+    votes = [int(local_proceed), int(not local_proceed), int(local_failed)]
+    dtype = torch.int32
+    if step_key is not None:
+        dtype = torch.int64
+        if local_proceed:
+            chunk, step = step_key
+            votes.extend((chunk, -chunk, step, -step))
+        else:
+            votes.extend((-_STEP_KEY_SENTINEL,) * 4)
+    flags = torch.tensor(votes, dtype=dtype, device="cpu")
     torch.distributed.all_reduce(flags, op=torch.distributed.ReduceOp.MAX, group=world_group.cpu_group)
-    return bool(flags[0].item()), bool(flags[1].item()), bool(flags[2].item())
+    any_proceed, any_stop, any_failed = (bool(flags[i].item()) for i in range(3))
+    if step_key is not None and any_proceed and not any_stop and not any_failed:
+        any_stop = flags[3].item() != -flags[4].item() or flags[5].item() != -flags[6].item()
+    return any_proceed, any_stop, any_failed
 
 
 def _gather_peer_error(
@@ -149,11 +163,17 @@ def advance_chunk(
         member = output.get_request_output(request_id)
         local_failed = member is not None and member.result is not None and member.result.error is not None
         local_continue = False
+        step_key = (0, 0)
         next_previous_step = previous_step
         if _chunk_step_pending(request_id, states, output):
             state = states[request_id]
             if plan is None and state.chunk_num_steps is not None:
-                plan = ChunkStepPlan(state.chunk_index, state.chunk_num_steps)
+                try:
+                    plan = ChunkStepPlan(state.chunk_index, state.chunk_num_steps)
+                except ValueError as exc:
+                    local_failed = True
+                    output = _fail_request_output(output, request_id, DiffusionOutput.from_exception(exc))
+                    member = output.get_request_output(request_id)
             if plan is not None:
                 final = planned_task(plan, plan.num_slots - 1, 0)
                 assert final is not None
@@ -172,9 +192,10 @@ def advance_chunk(
                     else:
                         local_continue = True
                         next_previous_step = state.step_in_chunk
+                        step_key = (state.chunk_index, state.step_in_chunk)
 
         any_continue, any_stop, any_failed = sync_chunk_step_decision(
-            world_group, local_proceed=local_continue, local_failed=local_failed
+            world_group, local_proceed=local_continue, local_failed=local_failed, step_key=step_key
         )
         if any_continue and not any_stop and not any_failed:
             previous_step = next_previous_step

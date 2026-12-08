@@ -12,7 +12,7 @@ from pathlib import Path
 from time import monotonic
 from types import SimpleNamespace
 from typing import cast
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 
 import pytest
 import torch
@@ -680,12 +680,18 @@ class _GroupedChunkRunner(DiffusionModelRunner):
 
 
 class _PostStepFailureChunkRunner(_GroupedChunkRunner):
+    _failure_chunk = 1
+
     def _update_states_after(
         self, states: list[StepRequestState], input_batch: InputBatch, interrupted: bool = False
     ) -> None:
-        if states[0].request_id == "req-1" and states[0].chunk_index == 1:
+        if states[0].request_id == "req-1" and states[0].chunk_index == self._failure_chunk:
             raise RuntimeError("post-step OOM")
         super()._update_states_after(states, input_batch, interrupted)
+
+
+class _PeerPostStepFailureChunkRunner(_PostStepFailureChunkRunner):
+    _failure_chunk = 0
 
 
 class _StagePayloadChunkRunner(_GroupedChunkRunner):
@@ -741,9 +747,11 @@ class _RankFailureChunkPipeline(_ThreeStepChunkPipeline):
 
     def step_scheduler(self, state: StepRequestState, noise_pred: torch.Tensor | None, **kwargs) -> None:
         if self.rank == 1 and state.request_id == "req-1":
-            if self.failure_stage == "client_cleanup" and state.step_in_chunk == 0:
+            if self.failure_stage in {"client_cleanup", "peer_post_step"} and state.step_in_chunk == 0:
                 raise OmniClientError("invalid chunk input", status_code=422, error_type="InvalidChunkError")
-            if state.step_in_chunk == {"scheduler": 0, "final_scheduler": 2, "release_hook": 0}.get(self.failure_stage):
+            if state.step_in_chunk == {"scheduler": 0, "final_scheduler": 2, "release_hook": 0, "kv_cleanup": 0}.get(
+                self.failure_stage
+            ):
                 raise RuntimeError(f"{self.failure_stage} failure")
             if self.failure_stage == "decode_diverged" and state.step_in_chunk == 2:
                 return
@@ -781,6 +789,13 @@ class _InteractiveRankFailureChunkPipeline(InteractionMixin, _RankFailureChunkPi
         self.prepared_chunks: list[tuple[str, int]] = []
 
     def peek_chunk_media(self, state: StepRequestState) -> ChunkMediaSpec:
+        if (
+            self.failure_stage == "decode_prep"
+            and self.rank == 1
+            and state.request_id == "req-1"
+            and state.chunk_denoise_completed
+        ):
+            raise RuntimeError("decode preparation failure")
         return ChunkMediaSpec(num_media_frames=1, fps=1.0, num_latent_frames=1)
 
     def post_decode(self, state: StepRequestState, **kwargs) -> DiffusionOutput | None:
@@ -804,15 +819,22 @@ class _InteractiveRankFailureChunkPipeline(InteractionMixin, _RankFailureChunkPi
 
 
 def _assert_grouped_chunk_failure_and_recovery(rank: int, device: torch.device, failure_stage: str) -> None:
-    interactive = failure_stage in {"interactive_decode", "interactive_decode_error", "interaction_apply"}
+    interactive = failure_stage in {
+        "decode_prep",
+        "interactive_decode",
+        "interactive_decode_error",
+        "interaction_apply",
+    }
     pipeline_cls = _InteractiveRankFailureChunkPipeline if interactive else _RankFailureChunkPipeline
     pipeline = pipeline_cls(rank, device, failure_stage)
     runner_cls: type[_GroupedChunkRunner] = _GroupedChunkRunner
     if failure_stage == "post_step" and rank == 1:
         runner_cls = _PostStepFailureChunkRunner
+    elif failure_stage == "peer_post_step" and rank == 0:
+        runner_cls = _PeerPostStepFailureChunkRunner
     elif failure_stage == "stage_payload":
         runner_cls = _StagePayloadChunkRunner
-    paged = failure_stage == "client_cleanup"
+    paged = failure_stage in {"client_cleanup", "kv_cleanup"}
     kv_mode = DiffusionKVCacheMode.PAGED_SCHEDULER if paged else DiffusionKVCacheMode.DENSE_LEGACY
     runner = _make_runner(kv_mode, runner_cls=runner_cls)
     runner.device = device
@@ -821,14 +843,29 @@ def _assert_grouped_chunk_failure_and_recovery(rank: int, device: torch.device, 
     if isinstance(pipeline, _InteractiveRankFailureChunkPipeline):
         runner._interaction_coordinator = pipeline._interaction_coordinator
 
-    wave = _make_scheduler_output(_make_step_request(6))
+    req = _make_step_request(6)
+    if failure_stage == "decode_prep":
+        req.sampling_params.streaming_buffer_seconds = 1.25
+    wave = _make_scheduler_output(req)
     if paged:
         remove_kv = MagicMock()
         runner.install_diffusion_kv_metadata = MagicMock()
         runner.remove_diffusion_kv_requests = remove_kv
         wave.scheduled_new_reqs[0].diffusion_kv_metadata = DiffusionKVMetadata("req-1", 1, ())
+    if failure_stage == "kv_cleanup":
+        expected_error = "Failed to remove paged KV metadata for req-1 on another rank"
+        if rank == 0:
+            expected_error = "paged KV cleanup failure"
+            remove_kv.side_effect = [RuntimeError(expected_error), None]
+        with pytest.raises(RuntimeError, match=expected_error):
+            runner.execute_stepwise(wave)
+        assert remove_kv.call_args_list == [call(["req-1"])] * (2 if rank == 0 else 3)
+        assert not runner.state_cache
+        assert runner.input_batch is None
+        return
+
     output = runner.execute_stepwise(wave).get_request_output("req-1")
-    if failure_stage not in {"scheduler", "release_hook", "client_cleanup"}:
+    if failure_stage not in {"scheduler", "release_hook", "client_cleanup", "peer_post_step"}:
         assert output is not None and not output.finished and output.result is None
         assert pipeline.denoise_calls == 2
         output = runner.execute_stepwise(_make_cached_scheduler_output()).get_request_output("req-1")
@@ -847,6 +884,8 @@ def _assert_grouped_chunk_failure_and_recovery(rank: int, device: torch.device, 
     local_error = {
         "decode_diverged": "Stepwise chunk decode diverged across ranks for request req-1",
         "post_step": "post-step OOM",
+        "peer_post_step": "invalid chunk input",
+        "decode_prep": "decode preparation failure",
         "interactive_decode": "interactive decode failure",
         "interactive_decode_error": "invalid decoded chunk",
         "interaction_apply": "interaction apply failure",
@@ -865,8 +904,9 @@ def _assert_grouped_chunk_failure_and_recovery(rank: int, device: torch.device, 
         assert output.result.error == local_error
     if failure_stage == "interactive_decode_error":
         assert output.result.error_status_code == 422 and output.result.error_type == "DecodeError"
-    if paged:
+    if failure_stage in {"client_cleanup", "peer_post_step"}:
         assert output.result.error_status_code == 422 and output.result.error_type == "InvalidChunkError"
+    if paged:
         remove_kv.assert_called_once_with(["req-1"])
     assert not runner.state_cache
     assert runner.input_batch is None
@@ -958,7 +998,9 @@ def _run_grouped_chunk_workers(rendezvous: str, failure_stage: str, *, use_ulyss
         "decode",
         "final_scheduler",
         "post_step",
+        "peer_post_step",
         "decode_diverged",
+        "decode_prep",
         "interactive_decode",
         "interactive_decode_error",
         "interaction_apply",
@@ -968,6 +1010,7 @@ def _run_grouped_chunk_workers(rendezvous: str, failure_stage: str, *, use_ulyss
         "missing_latents",
         "release_hook",
         "client_cleanup",
+        "kv_cleanup",
         "stage_payload",
     ],
 )
@@ -1535,7 +1578,8 @@ class TestRunner:
         assert runner.pipeline.denoise_calls == 2 and runner.pipeline.decode_calls == 0
         assert "req-1" not in runner.state_cache
 
-    def test_step_failure_releases_after_other_requests_decode(self, monkeypatch):
+    @pytest.mark.parametrize("release_fails", [False, True])
+    def test_step_failure_releases_after_other_requests_decode(self, monkeypatch, mocker, release_fails):
         class _SingleStepBatchPipeline(_RankFailureChunkPipeline):
             def prepare_encode(self, state: StepRequestState, **kwargs) -> StepRequestState:
                 state = super().prepare_encode(state, **kwargs)
@@ -1548,36 +1592,35 @@ class TestRunner:
                 assert self.decode_calls == 1
                 super().release_step_request(state)
 
-        runner = _make_runner()
-        pipeline = _SingleStepBatchPipeline(1, runner.device, "scheduler")
+        kv_mode = DiffusionKVCacheMode.PAGED_SCHEDULER if release_fails else DiffusionKVCacheMode.DENSE_LEGACY
+        runner = _make_runner(kv_mode)
+        pipeline = _SingleStepBatchPipeline(1, runner.device, "client_cleanup" if release_fails else "scheduler")
         runner.pipeline = pipeline
         monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
         wave = _make_batch_scheduler_output([_make_engine_request("req-1", 1), _make_engine_request("other", 1)])
+        cleanup = mocker.patch.object(runner, "remove_diffusion_kv_requests")
+        if release_fails:
+            mocker.patch.object(runner, "install_diffusion_kv_metadata")
+            for new_req in wave.scheduled_new_reqs:
+                new_req.diffusion_kv_metadata = DiffusionKVMetadata(new_req.request_id, 1, ())
 
         output = runner.execute_stepwise(wave)
 
         failed = output.get_request_output("req-1")
         assert failed is not None and failed.finished and failed.result is not None
-        assert failed.result.error == "scheduler failure"
         completed = output.get_request_output("other")
         assert completed is not None and completed.finished and completed.result is not None
         assert completed.result.error is None
-        assert pipeline.released == ["other", "req-1"]
-        assert not runner.state_cache
-        assert runner.input_batch is None
-
-    def test_step_failed_release_is_retried_without_grouping(self, monkeypatch):
-        runner = _make_runner()
-        pipeline = _RankFailureChunkPipeline(1, runner.device, "release_hook")
-        runner.pipeline = pipeline
-        monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
-
-        with pytest.raises(RuntimeError, match="release hook failure"):
-            runner.execute_stepwise(_make_scheduler_output(_make_step_request(6)))
-
-        first_attempt, retry = pipeline.release_attempts
-        assert first_attempt == retry
-        assert pipeline.released == ["req-1"]
+        assert [req_id for req_id, _ in pipeline.release_attempts] == ["other", "req-1"]
+        if release_fails:
+            assert failed.result.error == "invalid chunk input; cleanup failed: release hook failure"
+            assert failed.result.error_status_code == 422 and failed.result.error_type == "InvalidChunkError"
+            assert pipeline.released == ["other"]
+            cleanup.assert_called_once_with(["req-1", "other"])
+        else:
+            assert failed.result.error == "scheduler failure"
+            assert pipeline.released == ["other", "req-1"]
+            cleanup.assert_not_called()
         assert not runner.state_cache
         assert runner.input_batch is None
 
@@ -1624,6 +1667,27 @@ class TestRunner:
             cleanup.assert_called_once_with(["req-1"])
         else:
             cleanup.assert_not_called()
+
+    def test_ar_runner_raises_and_retries_after_grouped_paged_kv_cleanup_fails(self, monkeypatch, mocker):
+        pipeline = _ChunkedStepPipeline()
+        monkeypatch.setattr(pipeline, "step_scheduler", lambda *args, **kwargs: None)
+        runner = self._make_grouping_runner(pipeline, grouping=True)
+        runner.od_config.diffusion_kv_mode = DiffusionKVCacheMode.PAGED_SCHEDULER
+        mocker.patch.object(runner, "install_diffusion_kv_metadata")
+        cleanup = mocker.patch.object(
+            runner, "remove_diffusion_kv_requests", side_effect=[RuntimeError("paged KV cleanup failure"), None]
+        )
+        wave = _make_scheduler_output(_make_step_request(4))
+        wave.scheduled_new_reqs[0].diffusion_kv_metadata = DiffusionKVMetadata("req-1", 1, ())
+        monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
+
+        with pytest.raises(RuntimeError, match="paged KV cleanup failure"):
+            runner.execute_stepwise(wave)
+
+        assert cleanup.call_args_list == [call(["req-1"]), call(["req-1"])]
+        assert pipeline.denoise_calls == 2
+        assert not runner.state_cache
+        assert runner.input_batch is None
 
     def test_base_runner_never_groups_and_the_ar_policy_needs_capability_streaming_and_one_request(self, monkeypatch):
         """The shared runner is one step per call; the AR runner groups only a lone streaming request that declares it."""

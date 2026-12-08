@@ -238,6 +238,31 @@ def _assert_chunk_budget_consensus(rank: int) -> None:
     assert member.result.error == (f"Stepwise chunk execution failed on rank 1: {expected}" if rank == 0 else expected)
 
 
+def _assert_chunk_position_validation(rank: int, *, invalid_plan: bool) -> None:
+    state = StepRequestState(
+        "a",
+        OmniDiffusionSamplingParams(),
+        chunk_index=-1 if invalid_plan and rank == 1 else 0,
+        chunk_num_steps=4,
+        step_in_chunk=1 if invalid_plan else rank + 1,
+    )
+    states = {"a": state}
+    output = BatchRunnerOutput.from_list([RunnerOutput(request_id="a", step_index=state.step_in_chunk)])
+
+    result = advance_chunk("a", states, output, _NoAdvance(), previous_step=0)
+
+    assert not states
+    member = result.get_request_output("a")
+    assert member is not None and member.finished and member.result is not None
+    if invalid_plan:
+        expected = "A chunk plan requires a non-negative chunk and positive steps"
+        if rank == 0:
+            expected = f"Stepwise chunk execution failed on rank 1: {expected}"
+    else:
+        expected = "Stepwise chunk execution diverged across ranks for request a"
+    assert member.result.error == expected
+
+
 def _chunk_consensus_worker(rank: int, rendezvous: str) -> None:
     torch.distributed.init_process_group(
         "gloo", init_method=f"file://{rendezvous}", rank=rank, world_size=2, timeout=timedelta(seconds=30)
@@ -253,6 +278,8 @@ def _chunk_consensus_worker(rank: int, rendezvous: str) -> None:
         _assert_chunk_step_consensus(rank, diverged=True)
         _assert_chunk_step_consensus(rank)
         _assert_chunk_budget_consensus(rank)
+        _assert_chunk_position_validation(rank, invalid_plan=False)
+        _assert_chunk_position_validation(rank, invalid_plan=True)
     finally:
         parallel_state._WORLD = None
         torch.distributed.destroy_process_group()

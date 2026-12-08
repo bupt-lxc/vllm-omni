@@ -1698,8 +1698,10 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             num_waiting_reqs=scheduler_output.num_waiting_reqs,
             use_mixfusion=scheduler_output.use_mixfusion,
         )
+        kv_cleanup_exc: Exception | None = None
 
         def _release_grouped_request(req_id: str) -> None:
+            nonlocal kv_cleanup_exc
             release_exc: Exception | None = None
             try:
                 self.release_step_requests([req_id])
@@ -1710,21 +1712,30 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                 if batch is not None and req_id in batch.request_ids:
                     self.input_batch = None
                 if self.od_config.diffusion_kv_mode is DiffusionKVCacheMode.PAGED_SCHEDULER:
+                    local_kv_exc: Exception | None = None
                     try:
                         self.remove_diffusion_kv_requests([req_id])
                     except Exception as kv_exc:
-                        if release_exc is None:
-                            raise
+                        local_kv_exc = kv_exc
                         logger.error(
                             "Failed to remove paged KV metadata for %s during cleanup: %s",
                             req_id,
                             kv_exc,
                             exc_info=True,
                         )
+                    _, _, any_kv_failed = sync_chunk_step_decision(
+                        get_chunk_consensus_world_group(), local_proceed=False, local_failed=local_kv_exc is not None
+                    )
+                    if any_kv_failed:
+                        kv_cleanup_exc = (
+                            local_kv_exc
+                            if local_kv_exc is not None
+                            else RuntimeError(f"Failed to remove paged KV metadata for {req_id} on another rank")
+                        )
             if release_exc is not None:
                 raise release_exc
 
-        return advance_chunk(
+        output = advance_chunk(
             request_id,
             self.state_cache,
             output,
@@ -1732,6 +1743,9 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             previous_step=previous_step_in_chunk,
             release_request=_release_grouped_request,
         )
+        if kv_cleanup_exc is not None:
+            raise kv_cleanup_exc
+        return output
 
     def _step_execution_batch(self, states: Sequence[StepRequestState]) -> ExecutionBatch:
         """Describe independent step members before packing model-specific tensors."""
@@ -1757,7 +1771,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         result: DiffusionOutput | None,
         decode_exc: Exception | None,
         streaming_media_duration: float,
-    ) -> tuple[RunnerOutput, bool]:
+    ) -> tuple[RunnerOutput, bool, bool]:
         """Coordinate post-decode interaction hooks and stage-payload handoff across world ranks."""
         pipeline = self.pipeline
         output = RunnerOutput(request_id=req.request_id, step_index=req.step_index)
@@ -1779,7 +1793,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             if decode_failed:
                 output.finished = True
                 output.result = result
-            return output, False
+            return output, False, not decode_failed
         if any_interaction and any_skip_interaction:
             raise RuntimeError(f"Stepwise chunk boundary diverged across ranks for request {req.request_id}")
 
@@ -1799,7 +1813,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             if any_boundary_failed:
                 if boundary_exc is not None:
                     raise boundary_exc
-                return output, False
+                return output, False, True
             pipe.prepare_next_chunk(req)
             finished = req.request_denoise_completed
         else:
@@ -1829,7 +1843,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             if any_stage_failed:
                 if stage_exc is not None:
                     raise stage_exc
-                return output, False
+                return output, False, True
             if any_send and any_skip_send:
                 raise RuntimeError(f"Stepwise stage payload handoff diverged across ranks for request {req.request_id}")
             send_stage_payload = any_send
@@ -1838,7 +1852,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         output.finished = finished
         output.result = result
         output.streaming_media_duration = streaming_media_duration
-        return output, send_stage_payload
+        return output, send_stage_payload, False
 
     def _execute_stepwise_core(
         self,
@@ -1877,6 +1891,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             if world_group is not None:
                 assert len(states) == 1
             popped_failed_states: list[StepRequestState] = []
+            peer_failed = False
             attn_metadata: dict[str, Any] = {}
 
             kv_backend = getattr(self, "diffusion_kv_backend", None)
@@ -1948,6 +1963,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                     for req_idx, req in enumerate(states):
                         if world_group is None and req.latents is None:
                             raise RuntimeError(f"Stepwise request {req.request_id} has no latent state.")
+                        streaming_media_duration = 0.0
                         should_decode = False
                         scheduler_exc: Exception | None = None
                         try:
@@ -1974,6 +1990,12 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                                 should_decode = req.chunk_denoise_completed or req.request_denoise_completed
                             else:
                                 should_decode = req.denoise_completed
+                            if should_decode:
+                                if getattr(req.sampling, "streaming_buffer_seconds", None) is not None:
+                                    streaming_media_duration = (
+                                        cast(SupportsInteractionApply, pipeline).peek_chunk_media(req).duration_s
+                                    )
+                                clear_pipeline_stage_durations(pipeline)
                         except DiffusionRequestAbortedError as exc:
                             if world_group is not None:
                                 raise
@@ -1989,6 +2011,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                             )
                             if any_scheduler_failed:
                                 if scheduler_exc is None:
+                                    peer_failed = True
                                     runner_output_list.append(
                                         RunnerOutput(request_id=req.request_id, step_index=req.step_index)
                                     )
@@ -2002,17 +2025,11 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                             if scheduler_exc is not None:
                                 raise scheduler_exc
                             decoded: RunnerOutput | None = None
-                            streaming_media_duration = 0.0
                             streaming_next_media_duration = 0.0
                             if should_decode:
                                 result: DiffusionOutput | None = None
                                 decode_exc: Exception | None = None
                                 try:
-                                    if getattr(req.sampling, "streaming_buffer_seconds", None) is not None:
-                                        streaming_media_duration = (
-                                            cast(SupportsInteractionApply, pipeline).peek_chunk_media(req).duration_s
-                                        )
-                                    clear_pipeline_stage_durations(pipeline)
                                     result = pipeline.post_decode(req)
                                     if result is not None:
                                         result = self._prepare_output_for_transport(result, req.sampling)
@@ -2024,9 +2041,10 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                                         raise
                                     decode_exc = exc
                                 if world_group is not None:
-                                    decoded, send_stage_payload = self._finish_grouped_step_decode(
+                                    decoded, send_stage_payload, decode_peer_failed = self._finish_grouped_step_decode(
                                         req, world_group, result, decode_exc, streaming_media_duration
                                     )
+                                    peer_failed = peer_failed or decode_peer_failed
                                     if decoded.result is not None and decoded.result.error is not None:
                                         popped_state = self.state_cache.pop(req.request_id, None)
                                         if popped_state is not None:
@@ -2087,6 +2105,9 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                                 )
                             )
 
+                if world_group is not None and peer_failed:
+                    return BatchRunnerOutput.from_list(runner_output_list)
+
                 try:
                     if isinstance(noise_pred, list):
                         expected = len(states)
@@ -2118,7 +2139,31 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                         self._update_states_after(states, input_batch, pipeline_interrupted)
                     if popped_failed_states:
                         release = getattr(pipeline, "release_step_request", None)
-                        if callable(release):
+                        if callable(release) and world_group is None:
+                            for failed_state in popped_failed_states:
+                                try:
+                                    release(failed_state)
+                                except Exception as release_exc:
+                                    logger.error(
+                                        "Stepwise request cleanup failed for %s: %s",
+                                        failed_state.request_id,
+                                        release_exc,
+                                        exc_info=True,
+                                    )
+                                    for existing in runner_output_list:
+                                        if (
+                                            existing.request_id == failed_state.request_id
+                                            and (result := existing.result) is not None
+                                            and result.error is not None
+                                        ):
+                                            result.error = (
+                                                f"{result.error}; cleanup failed: {release_exc}"
+                                                if result.error
+                                                else f"Stepwise request cleanup failed: {release_exc}"
+                                            )
+                                            break
+                            popped_failed_states.clear()
+                        elif callable(release):
                             while popped_failed_states:
                                 release(popped_failed_states[-1])
                                 popped_failed_states.pop()
