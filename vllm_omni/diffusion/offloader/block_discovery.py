@@ -7,6 +7,8 @@ Shared between LayerWiseOffloadBackend and DistributedLayerwiseOffloadBackend.
 
 from __future__ import annotations
 
+from operator import attrgetter
+
 from torch import nn
 from vllm.logger import init_logger
 
@@ -59,7 +61,10 @@ def get_blocks_from_dit(
 
     blocks: list[nn.Module] = []
     for name in blocks_attr_names:
-        attr = getattr(model, name, None)
+        try:
+            attr = attrgetter(name)(model)
+        except AttributeError:
+            attr = None
         if attr is None:
             source = "OffloadPlan.block_attrs" if explicit_attrs else "_layerwise_offload_blocks_attrs"
             raise AttributeError(

@@ -1190,6 +1190,81 @@ def test_compile_pipeline_transformers_compiles_declared_targets_without_logging
 
 @pytest.mark.core_model
 @pytest.mark.cpu
+def test_compile_pipeline_transformers_resolves_dotted_target_and_deduplicates_aliases(monkeypatch):
+    model = _CompileTrackingModel()
+
+    class AliasedPipeline:
+        _dit_modules = ("model.model.language_model", "stored_alias", "transformer")
+
+        def __init__(self):
+            self.model = SimpleNamespace(model=SimpleNamespace(language_model=model))
+            self.stored_alias = model
+
+        @property
+        def transformer(self):
+            return self.model.model.language_model
+
+    pipeline = AliasedPipeline()
+    runner = _make_compile_runner()
+    runner.pipeline = pipeline
+    compiled_model = object()
+    compile_calls = []
+
+    def _regionally_compile(target, **kwargs):
+        compile_calls.append((target, kwargs))
+        return compiled_model
+
+    monkeypatch.setattr(model_runner_module, "regionally_compile", _regionally_compile)
+
+    runner._compile_pipeline_transformers()
+
+    assert compile_calls == [(model, {"dynamic": True})]
+    assert pipeline.model.model.language_model is compiled_model
+    assert "model.model.language_model" not in vars(pipeline)
+    assert pipeline.stored_alias is compiled_model
+    assert pipeline.transformer is compiled_model
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_compile_pipeline_transformers_skips_nested_dit_targets():
+    class Cosmos3Pipeline(torch.nn.Module):
+        _dit_modules = ("transformer.language_model", "transformer")
+
+        def __init__(self):
+            super().__init__()
+            self.transformer = _CompileTrackingModel()
+            self.transformer.language_model = _CompileTrackingModel()
+
+    pipeline = Cosmos3Pipeline()
+    runner = _make_compile_runner(compile_granularity="full")
+    runner.pipeline = pipeline
+
+    runner._compile_pipeline_transformers()
+
+    assert pipeline.transformer.compile_calls == [((), {"dynamic": True})]
+    assert pipeline.transformer.language_model.compile_calls == []
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_compile_pipeline_transformers_skips_missing_dotted_target(monkeypatch):
+    runner = object.__new__(DiffusionModelRunner)
+    runner.pipeline = SimpleNamespace(_dit_modules=("model.model.language_model",))
+    compiled = []
+    debug = []
+    monkeypatch.setattr(DiffusionModelRunner, "_compile_transformer", lambda self, name: compiled.append(name))
+    monkeypatch.setattr(model_runner_module.logger, "debug", lambda msg, *args: debug.append(msg % args))
+
+    runner._compile_pipeline_transformers()
+
+    assert compiled == []
+    assert len(debug) == 1
+    assert "torch.compile is not applied" in debug[0]
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
 @pytest.mark.parametrize("granularity", ["full", "regional"])
 def test_compile_strategy_respects_granularity(monkeypatch, granularity):
     from vllm_omni.diffusion.attention.strategy import AttentionStrategyRunner, ForwardStrategyPlan
