@@ -12,6 +12,7 @@ from vllm.logger import init_logger
 from vllm.outputs import CompletionOutput, PoolingOutput, PoolingRequestOutput, RequestError, RequestOutput
 from vllm.sampling_params import RequestOutputKind
 from vllm.tokenizers import TokenizerLike
+from vllm.utils.gc_utils import gc_untrack
 from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest, FinishReason
 from vllm.v1.engine.output_processor import OutputProcessor as VLLMOutputProcessor
 from vllm.v1.engine.output_processor import (
@@ -204,12 +205,30 @@ class OmniRequestState(RequestState):
 
     def apply_streaming_update(self, update) -> None:
         # Streaming updates are built from EngineCoreRequest.prompt_token_ids
-        # (a 32-bit ndarray on this side, see __init__); the base
-        # implementation evaluates ``update.prompt_token_ids or ()`` and
-        # extends self.prompt_token_ids with it, so hand it a plain list.
+        # (a 32-bit ndarray on this side, see __init__); prompt token updates
+        # evaluate ``update.prompt_token_ids or ()``, so hand them a plain list.
         if isinstance(update.prompt_token_ids, np.ndarray):
             update.prompt_token_ids = update.prompt_token_ids.tolist()
-        super().apply_streaming_update(update)
+        # Upstream RequestState.apply_streaming_update assumes a detokenizer
+        # exists to fold prior output tokens into the resumed prompt. Update
+        # the prompt and request state locally for no-detokenizer stages.
+        if self.detokenizer is None:
+            if hasattr(self, "_previous_prompt"):
+                setattr(
+                    self,
+                    "_previous_prompt",
+                    (self.prompt, self.prompt_token_ids, getattr(self, "streaming_output_start", 0)),
+                )
+            self.streaming_input = not update.final
+            if update.prompt:
+                self.prompt = (self.prompt + update.prompt) if self.prompt else update.prompt
+            self.prompt_token_ids = gc_untrack([*(self.prompt_token_ids or ()), *(update.prompt_token_ids or ())])
+            self.prompt_len = len(self.prompt_token_ids)
+            if self.stats is not None:
+                self.stats.arrival_time = update.arrival_time
+            self.is_prefilling = True
+        else:
+            super().apply_streaming_update(update)
         self.native_text_stats = RequestStateStats(arrival_time=float(update.arrival_time or 0.0))
 
     def add_multimodal_tensor(self, payload: Any | None, mm_type: str | None) -> None:
