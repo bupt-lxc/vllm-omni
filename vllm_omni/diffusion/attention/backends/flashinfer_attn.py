@@ -4,10 +4,13 @@
 from __future__ import annotations
 
 import itertools
+import sys
+import threading
 import weakref
+from collections import OrderedDict
 from dataclasses import dataclass
 from functools import cache
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 from packaging.version import InvalidVersion, Version
@@ -40,6 +43,95 @@ except Exception as e:
         "FlashInfer is unavailable; FLASHINFER_ATTN backend will not work. Reason: %s",
         e,
     )
+
+
+_FLOAT_WORKSPACE_BYTES = 128 * 1024 * 1024
+_MAX_SHARED_WRAPPERS_PER_BACKEND = 16
+_WORKSPACE_LOCK = threading.RLock()
+_SHARED_FLOAT_WORKSPACES: dict[tuple[torch.device, int], torch.Tensor] = {}
+
+
+@dataclass
+class _SharedWrapperEntry:
+    wrapper: Any
+    qo_indptr: torch.Tensor
+    kv_indptr: torch.Tensor
+    captured: bool = False
+
+
+_SHARED_WRAPPERS: dict[
+    tuple[torch.device, str],
+    OrderedDict[FlashInferAttentionImpl._WrapperPlanKey, _SharedWrapperEntry],
+] = {}
+
+
+def _normalize_device(device: torch.device) -> torch.device:
+    if device.type == "cuda" and device.index is None:
+        return torch.device("cuda", torch.accelerator.current_device_index())
+    return device
+
+
+def _is_stream_capturing(device: torch.device) -> bool:
+    if device.type != "cuda":
+        return False
+    if device.index is not None and torch.cuda.is_initialized():
+        if device.index != torch.accelerator.current_device_index():
+            stream = torch.cuda.current_stream(device)
+            is_capturing = getattr(stream, "is_capturing", None)
+            if callable(is_capturing):
+                return bool(is_capturing())
+    return torch.cuda.is_current_stream_capturing()
+
+
+def _get_shared_float_workspace(device: torch.device, workspace_bytes: int) -> torch.Tensor:
+    with _WORKSPACE_LOCK:
+        device = _normalize_device(device)
+        key = (device, workspace_bytes)
+        workspace = _SHARED_FLOAT_WORKSPACES.get(key)
+        if workspace is None:
+            if _is_stream_capturing(device):
+                raise RuntimeError("FLASHINFER_ATTN workspace must be initialized eagerly before CUDA graph capture.")
+            workspace = torch.empty(workspace_bytes, device=device, dtype=torch.uint8)
+            _SHARED_FLOAT_WORKSPACES[key] = workspace
+        return workspace
+
+
+def clear_flashinfer_workspaces(device: torch.device | None = None) -> None:
+    """Release cached shared FlashInfer workspaces and planned wrappers.
+
+    Invalidates registered denoise graphs and synchronizes affected CUDA
+    devices before freeing buffers. Callers holding standalone CUDA graphs
+    must release them first; raises ``RuntimeError`` during stream capture.
+    """
+    with _WORKSPACE_LOCK:
+        if not _SHARED_WRAPPERS and not _SHARED_FLOAT_WORKSPACES:
+            return
+        normalized_device = _normalize_device(device) if device is not None else None
+        if normalized_device is None:
+            wrapper_keys = set(_SHARED_WRAPPERS)
+            workspace_keys = set(_SHARED_FLOAT_WORKSPACES)
+        else:
+            wrapper_keys = {key for key in _SHARED_WRAPPERS if key[0] == normalized_device}
+            workspace_keys = {key for key in _SHARED_FLOAT_WORKSPACES if key[0] == normalized_device}
+
+        devices = {key[0] for key in wrapper_keys} | {key[0] for key in workspace_keys}
+        if not devices:
+            return
+        if any(dev.type == "cuda" for dev in devices):
+            if any(_is_stream_capturing(dev) for dev in devices):
+                raise RuntimeError("Cannot clear FLASHINFER_ATTN workspaces during CUDA graph capture.")
+            graph_mod = sys.modules.get("vllm_omni.diffusion.graph")
+            if graph_mod is not None:
+                graph_mod.invalidate_denoise_graphs("FLASHINFER_ATTN workspaces cleared")
+            if torch.cuda.is_initialized():
+                for dev in devices:
+                    if dev.type == "cuda":
+                        torch.accelerator.synchronize(dev)
+
+        for wrapper_key in wrapper_keys:
+            _SHARED_WRAPPERS.pop(wrapper_key, None)
+        for workspace_key in workspace_keys:
+            _SHARED_FLOAT_WORKSPACES.pop(workspace_key, None)
 
 
 # --- Unified fullgraph boundary --------------------------------------------
@@ -393,18 +485,8 @@ class FlashInferAttentionImpl(AttentionImpl):
         self._check_flashinfer_version()
 
         self.flashinfer_backend = self._select_backend(requested_backend, device=self.device)
-
-        workspace_size = 0 if self.flashinfer_backend == "cute-dsl" else 128 * 1024 * 1024
-        self._workspace = torch.empty(
-            workspace_size,
-            device=self.device,
-            dtype=torch.uint8,
-        )
-        self._wrapper = BatchPrefillWithRaggedKVCacheWrapper(
-            self._workspace,
-            kv_layout="NHD",
-            backend=self.flashinfer_backend,
-        )
+        self._wrapper: Any = None
+        self._active_wrapper: Any = None
         self._op_handle = _register_impl_for_boundary_op(self)
         # Tensor form of _op_handle for the boundary-op call site: an int would
         # become a per-instance literal guard in compiled graphs. CPU on
@@ -555,10 +637,17 @@ class FlashInferAttentionImpl(AttentionImpl):
         self,
         key: _WrapperPlanKey,
         flat_mask: torch.Tensor | None,
+        *,
+        wrapper: Any = None,
+        qo_indptr: torch.Tensor | None = None,
+        kv_indptr: torch.Tensor | None = None,
     ) -> None:
-        self._wrapper.plan(
-            self._qo_indptr,
-            self._kv_indptr,
+        wrapper = self._wrapper if wrapper is None else wrapper
+        qo_indptr = self._qo_indptr if qo_indptr is None else qo_indptr
+        kv_indptr = self._kv_indptr if kv_indptr is None else kv_indptr
+        wrapper.plan(
+            qo_indptr,
+            kv_indptr,
             key.num_q_heads,
             key.num_kv_heads,
             key.head_dim_qk,
@@ -572,6 +661,98 @@ class FlashInferAttentionImpl(AttentionImpl):
             kv_data_type=key.k_dtype,
             o_data_type=key.o_dtype,
         )
+
+    def _acquire_shared_wrapper(
+        self,
+        key: _WrapperPlanKey,
+        flat_mask: torch.Tensor | None,
+    ) -> Any:
+        with _WORKSPACE_LOCK:
+            device = _normalize_device(self.device)
+            pool_key = (device, self.flashinfer_backend)
+            pool = _SHARED_WRAPPERS.get(pool_key)
+            if pool is not None and (entry := pool.get(key)) is not None:
+                pool.move_to_end(key)
+                if flat_mask is not None:
+                    if _is_stream_capturing(device):
+                        raise RuntimeError("FLASHINFER_ATTN custom-mask planning cannot run during CUDA graph capture.")
+                    try:
+                        self._plan_wrapper(
+                            key,
+                            flat_mask,
+                            wrapper=entry.wrapper,
+                            qo_indptr=entry.qo_indptr,
+                            kv_indptr=entry.kv_indptr,
+                        )
+                    except Exception:
+                        pool.pop(key, None)
+                        if not pool:
+                            _SHARED_WRAPPERS.pop(pool_key, None)
+                        raise
+                elif _is_stream_capturing(device):
+                    entry.captured = True
+                return entry.wrapper
+
+            if _is_stream_capturing(device):
+                raise RuntimeError("FLASHINFER_ATTN wrapper must be warmed up eagerly before CUDA graph capture.")
+
+            wrapper = None
+            qo_indptr = None
+            kv_indptr = None
+            if pool is not None and len(pool) >= _MAX_SHARED_WRAPPERS_PER_BACKEND:
+                victim_key = next((pool_key_item for pool_key_item, entry in pool.items() if not entry.captured), None)
+                if victim_key is not None:
+                    old_entry = pool[victim_key]
+                    wrapper = old_entry.wrapper
+                    qo_indptr = (
+                        old_entry.qo_indptr
+                        if (victim_key.batch_size, victim_key.qo_len) == (key.batch_size, key.qo_len)
+                        else self._make_indptr(key.batch_size, key.qo_len)
+                    )
+                    kv_indptr = (
+                        old_entry.kv_indptr
+                        if (victim_key.batch_size, victim_key.kv_len) == (key.batch_size, key.kv_len)
+                        else self._make_indptr(key.batch_size, key.kv_len)
+                    )
+                    pool.pop(victim_key)
+                else:
+                    logger.warning_once(
+                        "FLASHINFER_ATTN wrapper pool on %s (%s) exceeded %d entries because all cached entries are "
+                        "pinned by CUDA graphs; allocating an additional wrapper.",
+                        device,
+                        self.flashinfer_backend,
+                        _MAX_SHARED_WRAPPERS_PER_BACKEND,
+                    )
+
+            if wrapper is None:
+                workspace_size = 0 if self.flashinfer_backend == "cute-dsl" else _FLOAT_WORKSPACE_BYTES
+                workspace = _get_shared_float_workspace(device, workspace_size)
+                wrapper = BatchPrefillWithRaggedKVCacheWrapper(
+                    workspace,
+                    kv_layout="NHD",
+                    backend=self.flashinfer_backend,
+                )
+                qo_indptr = self._make_indptr(key.batch_size, key.qo_len)
+                kv_indptr = self._make_indptr(key.batch_size, key.kv_len)
+
+            try:
+                self._plan_wrapper(
+                    key,
+                    flat_mask,
+                    wrapper=wrapper,
+                    qo_indptr=qo_indptr,
+                    kv_indptr=kv_indptr,
+                )
+            except Exception:
+                if pool is not None and not pool:
+                    _SHARED_WRAPPERS.pop(pool_key, None)
+                raise
+            _SHARED_WRAPPERS.setdefault(pool_key, OrderedDict())[key] = _SharedWrapperEntry(
+                wrapper=wrapper,
+                qo_indptr=qo_indptr,
+                kv_indptr=kv_indptr,
+            )
+            return wrapper
 
     @torch.compiler.disable
     def _make_indptr(self, batch_size: int, sequence_length: int) -> torch.Tensor:
@@ -637,27 +818,34 @@ class FlashInferAttentionImpl(AttentionImpl):
                 custom_mask = custom_mask.unsqueeze(0).expand(batch_size, -1, -1)
             flat_mask = custom_mask.contiguous().view(-1)
 
-        self._ensure_plan(
-            FlashInferAttentionImpl._WrapperPlanKey(
-                batch_size=batch_size,
-                qo_len=qo_len,
-                kv_len=kv_len,
-                num_q_heads=num_q_heads,
-                num_kv_heads=num_kv_heads,
-                head_dim_qk=head_dim_qk,
-                head_dim_k=head_dim_k,
-                head_dim_vo=head_dim_vo,
-                q_dtype=q.dtype,
-                k_dtype=k.dtype,
-                v_dtype=v.dtype,
-                o_dtype=query.dtype,
-                causal=self.causal,
-                softmax_scale=self.softmax_scale,
-                has_custom_mask=flat_mask is not None,
-            ),
-            flat_mask,
+        plan_key = FlashInferAttentionImpl._WrapperPlanKey(
+            batch_size=batch_size,
+            qo_len=qo_len,
+            kv_len=kv_len,
+            num_q_heads=num_q_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim_qk=head_dim_qk,
+            head_dim_k=head_dim_k,
+            head_dim_vo=head_dim_vo,
+            q_dtype=q.dtype,
+            k_dtype=k.dtype,
+            v_dtype=v.dtype,
+            o_dtype=query.dtype,
+            causal=self.causal,
+            softmax_scale=self.softmax_scale,
+            has_custom_mask=flat_mask is not None,
         )
-        out = self._run_wrapper(q, k, v, q_scale, k_scale, v_scale)
+        if getattr(self, "_wrapper", None) is not None:
+            self._ensure_plan(plan_key, flat_mask)
+            out = self._run_wrapper(q, k, v, q_scale, k_scale, v_scale)
+        else:
+            with _WORKSPACE_LOCK:
+                wrapper = self._acquire_shared_wrapper(plan_key, flat_mask)
+                self._active_wrapper = wrapper
+                try:
+                    out = self._run_wrapper(q, k, v, q_scale, k_scale, v_scale)
+                finally:
+                    self._active_wrapper = None
         out = out.reshape(batch_size, qo_len, num_q_heads, head_dim_vo)
         return out.to(query.dtype) if out.dtype != query.dtype else out
 
@@ -671,8 +859,12 @@ class FlashInferAttentionImpl(AttentionImpl):
         k_scale: float,
         v_scale: float,
     ) -> torch.Tensor:
+        wrapper = (
+            self._wrapper if getattr(self, "_wrapper", None) is not None else getattr(self, "_active_wrapper", None)
+        )
+        assert wrapper is not None
         try:
-            return self._wrapper.run(
+            return wrapper.run(
                 query,
                 key,
                 value,
@@ -685,7 +877,7 @@ class FlashInferAttentionImpl(AttentionImpl):
             # Apply some scales manually.
             if q_scale != 1.0 or k_scale != 1.0:
                 raise NotImplementedError("FlashInfer/CuTeDSL backend doesn't support quantizing QK into FP8 yet.")
-            out = self._wrapper.run(query, key, value)
+            out = wrapper.run(query, key, value)
             if v_scale is not None and v_scale != 1.0:
                 out = out * v_scale
             return out
