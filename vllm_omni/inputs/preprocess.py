@@ -126,8 +126,10 @@ class OmniRenderer:
         renderer = cast(BaseRenderer, self)
         self._validate_video_processor_kwargs(prompt)
         if self._routes_no_media_kwargs(prompt):
+            prompt_token_ids = prompt["prompt_token_ids"]
+            renderer.validate_token_ids(prompt_token_ids)
             inputs = renderer._process_multimodal(
-                prompt["prompt_token_ids"],
+                prompt_token_ids,
                 {},
                 mm_processor_kwargs=prompt["mm_processor_kwargs"],
                 mm_uuids=prompt.get("multi_modal_uuids"),
@@ -144,8 +146,10 @@ class OmniRenderer:
         renderer = cast(BaseRenderer, self)
         self._validate_video_processor_kwargs(prompt)
         if self._routes_no_media_kwargs(prompt):
+            prompt_token_ids = prompt["prompt_token_ids"]
+            renderer.validate_token_ids(prompt_token_ids)
             inputs = await renderer._process_multimodal_async(
-                prompt["prompt_token_ids"],
+                prompt_token_ids,
                 {},
                 mm_processor_kwargs=prompt["mm_processor_kwargs"],
                 mm_uuids=prompt.get("multi_modal_uuids"),

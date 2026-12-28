@@ -28,7 +28,9 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 class _Renderer(BaseRenderer):
     def __init__(self):
-        self.model_config = SimpleNamespace(is_encoder_decoder=False, enable_prompt_embeds=True)
+        self.model_config = SimpleNamespace(
+            is_encoder_decoder=False, enable_prompt_embeds=True, get_vocab_size=lambda: 100
+        )
         self.tokenizer = None
         self.default_cmpl_tok_params = TokenizeParams(max_total_tokens=128)
         self._tokenize_prompt = lambda prompt, params: {**prompt, "prompt_token_ids": [1, 2, 3]}
@@ -89,6 +91,40 @@ def test_process_inputs_routes_no_media_processor_kwargs(renderer, kwargs, token
         mm_uuids=None,
         skip_mm_cache=False,
     )
+
+
+@pytest.mark.parametrize("async_mode", [False, True])
+@pytest.mark.parametrize("prompt_token_ids", [[1, 100], [-1]])
+def test_no_media_processor_kwargs_rejects_invalid_token_ids(renderer, async_mode, prompt_token_ids):
+    prompt = {"prompt_token_ids": prompt_token_ids, "mm_processor_kwargs": {}}
+
+    def render():
+        if async_mode:
+            return asyncio.run(renderer.render_cmpl_async([prompt]))
+        return renderer.render_cmpl([prompt])
+
+    with pytest.raises(VLLMValidationError, match="out of vocabulary"):
+        render()
+    renderer._process_multimodal.assert_not_called()
+    renderer._process_multimodal_async.assert_not_awaited()
+
+
+@pytest.mark.parametrize("async_mode", [False, True])
+def test_prompt_embeds_bypass_token_id_validation(renderer, async_mode):
+    prompt = {
+        "prompt_embeds": torch.ones(3, 4),
+        "prompt_token_ids": [9999999],
+        "mm_processor_kwargs": {},
+    }
+
+    if async_mode:
+        (result,) = asyncio.run(renderer.render_cmpl_async([prompt]))
+    else:
+        (result,) = renderer.render_cmpl([prompt])
+
+    torch.testing.assert_close(result["prompt_embeds"], prompt["prompt_embeds"])
+    renderer._process_multimodal.assert_not_called()
+    renderer._process_multimodal_async.assert_not_awaited()
 
 
 @pytest.mark.parametrize("async_mode", [False, True])
