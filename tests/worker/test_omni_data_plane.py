@@ -9,6 +9,7 @@ from collections import defaultdict
 from concurrent.futures import Future, ThreadPoolExecutor
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -1175,6 +1176,7 @@ def test_native_worker_fifo_thread_affinity_and_signals():
         assert all(c[2] != owner for c in publishes)  # published on the worker thread
         result = a.get_output()
         assert a.get_output() is result and result.inter_stage_outputs is None  # resolution is cached
+        assert a._source is None
         assert result.omni_connector_output == "ready"
         assert calls[-2:] == [("signals", owner)] * 2  # signals resolve lazily on the caller thread
     finally:
@@ -1212,6 +1214,41 @@ def test_native_worker_capacity_error_cache_and_tp_gates():
     assert OmniGPUModelRunner._uses_native_output_materializer(runner) is False  # TP>1 keeps TP consumers
     runner.vllm_config.parallel_config.tensor_parallel_size = 1
     assert OmniGPUModelRunner._uses_native_output_materializer(runner) is True
+
+
+@pytest.mark.parametrize("failure", ["get_output", "publish", "salvage_error"])
+def test_native_output_salvages_source_kv_on_failure(failure):
+    kv_output = object()
+    source = _Output(error=ValueError("inner failed") if failure in {"get_output", "salvage_error"} else None)
+    source.get_kv_connector_output = (
+        MagicMock(side_effect=RuntimeError("salvage failed")) if failure == "salvage_error" else lambda: kv_output
+    )
+    plane = _bare_plane()
+    if failure == "publish":
+        plane.publish_output = MagicMock(side_effect=RuntimeError("publish failed"))
+    worker = NativeOutputWorker(1)
+    try:
+        native = worker.submit(source, plane)
+        assert native._future is not None and native._future.exception(timeout=3) is not None
+        if failure in {"get_output", "publish"}:
+            assert native.get_kv_connector_output() is kv_output
+            assert native._source is source
+        if failure == "salvage_error":
+            with pytest.raises(ValueError, match="inner failed"):
+                native.get_output()
+        elif failure == "get_output":
+            with pytest.raises(ValueError, match="inner failed"):
+                native.get_output()
+        else:
+            with pytest.raises(RuntimeError, match="publish failed"):
+                native.get_output()
+        if failure in {"get_output", "publish"}:
+            assert native.get_kv_connector_output() is kv_output
+        else:
+            assert native.get_kv_connector_output() is None
+        assert native._source is None
+    finally:
+        worker.close()
 
 
 @pytest.mark.parametrize(

@@ -110,6 +110,40 @@ def test_generation_scheduler_preserves_auxiliary_output_metadata() -> None:
     assert list(metadata.block_hashes[request.request_id]) == request.block_hashes
 
 
+def test_generation_scheduler_schedules_kv_checksum_before_metadata_and_clears_pending():
+    request = Request("checksum", [1, 2], SamplingParams(max_tokens=2), pooling_params=None)
+    scheduler = _make_generation_scheduler(request)
+    scheduler.connector = object()
+    scheduler.kv_cache_manager.get_block_ids = lambda: ([1],)
+    events = []
+
+    def on_scheduled(output, requests):
+        output.kv_checksums_to_send = {"prev": b"checksum"}
+        events.append(("scheduled", output, requests))
+
+    def build_meta(connector, output):
+        events.append(("metadata", output.kv_checksums_to_send))
+        return "meta"
+
+    scheduler.kv_checksum = SimpleNamespace(on_scheduled=on_scheduled)
+    scheduler._build_kv_connector_meta = build_meta
+
+    output = scheduler._build_generation_scheduler_output(
+        new_reqs_data=[],
+        cached_reqs_data=CachedRequestData.make_empty(),
+        num_scheduled_tokens={request.request_id: 1},
+        scheduled_spec_decode_tokens={},
+        scheduled_encoder_inputs={},
+    )
+
+    assert [event[0] for event in events] == ["scheduled", "metadata"]
+    assert events[0][1:] == (output, scheduler.requests)
+    assert events[1][1] == {"prev": b"checksum"}
+    assert output.kv_connector_metadata == "meta"
+    assert output.kv_connector_block_state is None
+    assert output.kv_checksums_to_send is None
+
+
 @pytest.mark.parametrize("kind", ["plain", "mixed", "resumed"])
 def test_generation_dispatches_the_v2_prefill_tokens(kind):
     mixed = kind == "mixed"

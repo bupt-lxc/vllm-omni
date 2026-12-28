@@ -906,6 +906,33 @@ def test_async_output_preserves_fixed_token_scores_on_host(monkeypatch) -> None:
 
 
 @pytest.mark.cpu
+@pytest.mark.parametrize("failure", ["synchronize", "post_sync"])
+def test_async_output_takes_kv_results_once_before_failures(monkeypatch, failure) -> None:
+    monkeypatch.setattr(torch.accelerator, "set_stream", lambda _stream: None)
+    kv_output = object()
+    take_kv_transfer_results = MagicMock(side_effect=lambda value: setattr(value, "kv_connector_output", kv_output))
+    kwargs = {"take_kv_transfer_results": take_kv_transfer_results}
+    if failure == "synchronize":
+        kwargs["copy_event"] = SimpleNamespace(
+            record=lambda _s: None,
+            synchronize=MagicMock(side_effect=RuntimeError("copy failed")),
+        )
+    else:
+        kwargs["pending_aux_output"] = SimpleNamespace(
+            enqueue_cpu_copy=lambda **_kw: None,
+            process_output=MagicMock(side_effect=RuntimeError("aux output failed")),
+        )
+    output = _async_output(**kwargs)
+
+    for _ in range(2):
+        with pytest.raises(RuntimeError):
+            output.get_output()
+
+    take_kv_transfer_results.assert_called_once_with(output.model_runner_output)
+    assert output.get_kv_connector_output() is kv_output
+
+
+@pytest.mark.cpu
 def test_async_mm_snapshot_owns_output_until_copy_finishes() -> None:
     runner = OmniARModelRunner.__new__(OmniARModelRunner)
     runner.model_config = SimpleNamespace(async_chunk=True)
