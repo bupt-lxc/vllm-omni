@@ -580,64 +580,72 @@ class DiffusionEngine:
         generator = self.get_output_stream(request_id)
         log_execution = getattr(getattr(self, "od_config", None), "enable_execution_summary", False) is True
         num_streamed_frames = 0
-        async for output in generator:
-            output_ready_wait_time = output.output_ready_wait_time
-            # The stream now materializes async outputs before yielding. Keep
-            # that wait separate from execution time in the timing breakdown.
-            exec_total_time = time.perf_counter() - exec_start_time - output_ready_wait_time
-            postprocess_start_time = time.perf_counter()
-            scheduler_metrics = diffusion_scheduler_waiting_metrics(getattr(self, "_scheduler_num_waiting_reqs", 0))
-            try:
-                formatted_outputs = self.postprocess_output(request, output)
-            except Exception as exc:
-                # Preserve the latest scheduler snapshot across terminal
-                # abort/error paths, which do not produce formatted outputs.
-                setattr(exc, "diffusion_metrics", scheduler_metrics)
+        active_exc: BaseException | None = None
+        try:
+            async for output in generator:
+                output_ready_wait_time = output.output_ready_wait_time
+                # The stream now materializes async outputs before yielding. Keep
+                # that wait separate from execution time in the timing breakdown.
+                exec_total_time = time.perf_counter() - exec_start_time - output_ready_wait_time
+                postprocess_start_time = time.perf_counter()
+                scheduler_metrics = diffusion_scheduler_waiting_metrics(getattr(self, "_scheduler_num_waiting_reqs", 0))
                 try:
-                    await generator.aclose()
-                except Exception as close_error:
-                    raise exc from close_error
-                raise
-            execution = None
-            if log_execution:
-                execution, num_streamed_frames = self._execution_facts(
-                    request, output, formatted_outputs, num_streamed_frames
+                    formatted_outputs = self.postprocess_output(request, output)
+                except Exception as exc:
+                    # Preserve the latest scheduler snapshot across terminal
+                    # abort/error paths, which do not produce formatted outputs.
+                    setattr(exc, "diffusion_metrics", scheduler_metrics)
+                    raise
+                execution = None
+                if log_execution:
+                    execution, num_streamed_frames = self._execution_facts(
+                        request, output, formatted_outputs, num_streamed_frames
+                    )
+                postprocess_time = time.perf_counter() - postprocess_start_time
+                step_total_ms = (time.perf_counter() - diffusion_engine_start_time) * 1000
+                logger.debug(
+                    "DiffusionEngine.step_streaming breakdown: preprocess=%.2f ms, "
+                    "add_req_and_wait=%.2f ms, output_ready_wait=%.2f ms, "
+                    "postprocess=%.2f ms, total=%.2f ms",
+                    preprocess_time * 1000,
+                    exec_total_time * 1000,
+                    output_ready_wait_time * 1000,
+                    postprocess_time * 1000,
+                    step_total_ms,
                 )
-            postprocess_time = time.perf_counter() - postprocess_start_time
-            step_total_ms = (time.perf_counter() - diffusion_engine_start_time) * 1000
-            logger.debug(
-                "DiffusionEngine.step_streaming breakdown: preprocess=%.2f ms, "
-                "add_req_and_wait=%.2f ms, output_ready_wait=%.2f ms, "
-                "postprocess=%.2f ms, total=%.2f ms",
-                preprocess_time * 1000,
-                exec_total_time * 1000,
-                output_ready_wait_time * 1000,
-                postprocess_time * 1000,
-                step_total_ms,
-            )
-            for request_output in formatted_outputs:
-                metrics_update: dict[str, float | dict[str, Any]] = {
-                    "preprocess_time_ms": preprocess_time * 1000,
-                    "diffusion_engine_exec_time_ms": exec_total_time * 1000,
-                    "output_ready_wait_time_ms": output_ready_wait_time * 1000,
-                    "postprocess_time_ms": postprocess_time * 1000,
-                    **scheduler_metrics,
-                }
-                if request.scheduler_queue_wait_ms is not None:
-                    metrics_update[SCHEDULER_QUEUE_WAIT_MS] = request.scheduler_queue_wait_ms
-                vae_decode_ms = extract_diffusion_vae_decode_ms(output)
-                if vae_decode_ms is not None:
-                    metrics_update["vae_decode_time_ms"] = vae_decode_ms
-                forward_ms = extract_diffusion_denoise_ms(output)
-                if forward_ms is not None:
-                    metrics_update["forward_time_ms"] = forward_ms
-                kv_recv_ms = getattr(output, "kv_recv_ms", 0.0)
-                if kv_recv_ms > 0:
-                    metrics_update["kv_recv_time_ms"] = kv_recv_ms
-                if execution is not None:
-                    metrics_update[EXECUTION_METRICS_KEY] = execution
-                request_output.metrics.update(metrics_update)
-            yield formatted_outputs
+                for request_output in formatted_outputs:
+                    metrics_update: dict[str, float | dict[str, Any]] = {
+                        "preprocess_time_ms": preprocess_time * 1000,
+                        "diffusion_engine_exec_time_ms": exec_total_time * 1000,
+                        "output_ready_wait_time_ms": output_ready_wait_time * 1000,
+                        "postprocess_time_ms": postprocess_time * 1000,
+                        **scheduler_metrics,
+                    }
+                    if request.scheduler_queue_wait_ms is not None:
+                        metrics_update[SCHEDULER_QUEUE_WAIT_MS] = request.scheduler_queue_wait_ms
+                    vae_decode_ms = extract_diffusion_vae_decode_ms(output)
+                    if vae_decode_ms is not None:
+                        metrics_update["vae_decode_time_ms"] = vae_decode_ms
+                    forward_ms = extract_diffusion_denoise_ms(output)
+                    if forward_ms is not None:
+                        metrics_update["forward_time_ms"] = forward_ms
+                    kv_recv_ms = getattr(output, "kv_recv_ms", 0.0)
+                    if kv_recv_ms > 0:
+                        metrics_update["kv_recv_time_ms"] = kv_recv_ms
+                    if execution is not None:
+                        metrics_update[EXECUTION_METRICS_KEY] = execution
+                    request_output.metrics.update(metrics_update)
+                yield formatted_outputs
+        except BaseException as exc:
+            active_exc = exc
+            raise
+        finally:
+            try:
+                await generator.aclose()
+            except Exception as close_error:
+                if active_exc is not None and not isinstance(active_exc, GeneratorExit):
+                    raise active_exc from close_error
+                raise
 
     def _execution_facts(
         self,
@@ -754,6 +762,8 @@ class DiffusionEngine:
         while not self.stop_event.is_set():
             self._process_aborts_queue()
             self._process_rpc_queue()
+            if self.stop_event.is_set():
+                break
             self._expire_streaming_idle()
             if self._scheduling_paused or self._playback_blocked() or not self.scheduler.has_requests():
                 # A paused/idle engine has no next wave to deliver an abort.
@@ -888,6 +898,8 @@ class DiffusionEngine:
                 with self._cv:
                     finished_req_ids = self.scheduler.update_from_output(sched_output, runner_output)
                 self._process_rpc_queue()
+                if self.stop_event.is_set():
+                    break
                 self._emit_outputs(
                     finished_req_ids,
                     sched_output.scheduled_request_ids,
@@ -1205,7 +1217,7 @@ class DiffusionEngine:
         Running these here means executor calls are naturally serialized
         against execute_fn() without any mutual-exclusion locking.
         """
-        while True:
+        while self.stop_event is None or not self.stop_event.is_set():
             try:
                 task = self._rpc_queue.get_nowait()
             except queue.Empty:
@@ -1218,7 +1230,8 @@ class DiffusionEngine:
                     request_id = task.args[0] if task.args else (task.kwargs or {})["request_id"]
                     interaction = task.args[1] if len(task.args) >= 2 else (task.kwargs or {}).get("interaction")
                     if (
-                        isinstance(interaction, dict)
+                        (self.stop_event is None or not self.stop_event.is_set())
+                        and isinstance(interaction, dict)
                         and isinstance(interaction.get("event_id"), str)
                         and self.scheduler.get_request_state(request_id) is task.interaction_state
                     ):
@@ -1411,6 +1424,7 @@ class DiffusionEngine:
             while not self.abort_queue.empty():
                 self.abort_queue.get_nowait()
             streams = list(self._out_streams.items())
+            self._out_streams.clear()
             self._cv.notify_all()
 
         logger.error("Diffusion engine failed; stopping workers before releasing KV pages", exc_info=exc)
