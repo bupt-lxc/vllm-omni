@@ -28,6 +28,7 @@ from functools import partial
 from typing import Any, cast
 
 import numpy as np
+import regex as re
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -146,6 +147,20 @@ try:
     import flash_attn
 except (ImportError, ModuleNotFoundError):
     flash_attn = None
+
+_CHATML_LIKE_TOKEN = re.compile(r"<\|[^|]+\|>")
+
+
+def sanitize_transcription_user_text(text: str) -> str:
+    """Strip ChatML-style special tokens (`<|...|>`) to a fixpoint and trim whitespace."""
+    if not text:
+        return ""
+    prev = None
+    while prev != text:
+        prev = text
+        text = _CHATML_LIKE_TOKEN.sub("", text)
+    return text.strip()
+
 
 logger = init_logger(__name__)
 
@@ -1830,8 +1845,8 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
             to_language = "en"
 
         # Get full language names from supported_languages mapping
-        full_lang_name = cls.supported_languages.get(language, "")
-        full_lang_name_to = cls.supported_languages.get(to_language, "")
+        full_lang_name = cls.supported_languages.get(language, "") if language is not None else ""
+        full_lang_name_to = cls.supported_languages.get(to_language, "") if to_language is not None else ""
 
         if task_type == "transcribe" and full_lang_name:
             instruction += f" into {full_lang_name}"
@@ -1843,8 +1858,9 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
 
         instruction += "."
 
-        if request_prompt:
-            instruction += f" {request_prompt}"
+        clean_prompt = sanitize_transcription_user_text(request_prompt)
+        if clean_prompt:
+            instruction += f" {clean_prompt}"
 
         processor = cached_processor_from_config(model_config, processor_cls=Qwen3OmniMoeProcessor)
         # Audio placeholder format: <|audio_start|><|audio_pad|><|audio_end|>
