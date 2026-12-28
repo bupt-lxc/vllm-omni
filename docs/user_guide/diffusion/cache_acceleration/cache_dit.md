@@ -27,17 +27,20 @@ See supported models list in [Supported Models](../../diffusion_features.md#supp
 
 ### Parallelism Compatibility
 
-The shared Cache-DiT backend rejects combining CFG parallelism with sequence or
-tensor parallelism in the same run, and this restriction applies to every
-Cache-DiT pipeline. Cache decisions stay local to each CFG branch and are not
-synchronized across shards of the same branch, so different shards could skip
-different middle blocks and leave collectives unbalanced. To keep Cache-DiT in
-that topology, set `sequence_parallel_size=1` and
-`tensor_parallel_size=1`; otherwise disable Cache-DiT. Cache-DiT remains usable
-with CFG parallelism alone and with
-sequence or tensor parallelism alone, where the model supports them. CFG
-parallelism combined with sequence or tensor parallelism remains available when
-Cache-DiT is disabled.
+The shared Cache-DiT backend rejects combining CFG parallelism with sequence
+parallelism, tensor parallelism, or HSDP parameter sharding
+(`use_hsdp=True` with `hsdp_shard_size > 1`) in the same run, and this
+restriction applies to every Cache-DiT pipeline. Cache decisions stay local to
+each CFG branch and are not synchronized across shard collectives, so ranks
+could skip different middle blocks and leave SP/TP or FSDP2 parameter
+all-gather collectives unbalanced. To keep Cache-DiT in that topology, set
+`sequence_parallel_size=1`, `tensor_parallel_size=1`, and disable HSDP sharding
+(`use_hsdp=False`, or `hsdp_shard_size=1` with
+`hsdp_replicate_size=cfg_parallel_size`); otherwise disable Cache-DiT.
+Cache-DiT remains usable with CFG parallelism alone and with sequence
+parallelism, tensor parallelism, or HSDP alone, where the model supports them.
+CFG parallelism combined with sequence parallelism, tensor parallelism, or HSDP
+remains available when Cache-DiT is disabled.
 
 ---
 
@@ -360,19 +363,21 @@ cache_config={
 }
 ```
 
-### Common Issue 2: Cache-DiT with CFG and SP/TP
+### Common Issue 2: Cache-DiT with CFG and SP/TP/HSDP
 
 **Symptoms**: Cache-DiT enablement fails with:
 
 ```text
-ValueError: Cache-DiT does not support CFG parallelism combined with sequence or tensor parallelism
+ValueError: Cache-DiT does not support CFG parallelism combined with sequence parallelism, tensor parallelism, or HSDP sharding
 ```
 
-**Solution**: Disable Cache-DiT or set `sequence_parallel_size=1` and
-`tensor_parallel_size=1`. Cache-DiT keeps its decisions local to each CFG branch
-and cannot synchronize them across shards of that branch when CFG and SP/TP are
-active together. CFG parallelism alone and sequence or tensor parallelism alone
-remain supported with Cache-DiT where the model supports them.
+**Solution**: Disable Cache-DiT or set `sequence_parallel_size=1`,
+`tensor_parallel_size=1`, and disable HSDP sharding (`use_hsdp=False`, or
+`hsdp_shard_size=1` with `hsdp_replicate_size=cfg_parallel_size`). Cache-DiT keeps its decisions local to each CFG branch
+and cannot synchronize them across shard collectives when CFG is combined with
+SP, TP, or HSDP sharding. CFG parallelism alone and sequence parallelism,
+tensor parallelism, or HSDP alone remain supported with Cache-DiT where the
+model supports them.
 
 ---
 

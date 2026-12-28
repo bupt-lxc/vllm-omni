@@ -285,7 +285,12 @@ def test_separate_wan22_custom_enabler_has_separate_cfg(mock_cache_dit, mock_blo
 
 
 @contextmanager
-def _cfg_parallel(world_size: int | None, sp_world_size: int = 1, tp_world_size: int = 1):
+def _cfg_parallel(
+    world_size: int | None,
+    sp_world_size: int = 1,
+    tp_world_size: int = 1,
+    fs_world_size: int = 1,
+):
     """Pretend the CFG-parallel group has ``world_size`` ranks (``None``: parallel state not initialized)."""
     with (
         patch(
@@ -303,6 +308,10 @@ def _cfg_parallel(world_size: int | None, sp_world_size: int = 1, tp_world_size:
         patch(
             "vllm.distributed.get_tensor_model_parallel_world_size",
             return_value=tp_world_size,
+        ),
+        patch(
+            "vllm_omni.diffusion.distributed.parallel_state.get_fully_shard_world_size",
+            return_value=fs_world_size,
         ),
     ):
         yield
@@ -396,11 +405,11 @@ def test_backend_marks_pipeline_one_call_per_cfg_rank(mock_cache_dit, cfg_world_
 
 
 @pytest.mark.parametrize(
-    ("sp_world_size", "tp_world_size"),
-    [(2, 1), (1, 2), (2, 2)],
+    ("sp_world_size", "tp_world_size", "fs_world_size"),
+    [(2, 1, 1), (1, 2, 1), (1, 1, 2), (2, 2, 1)],
 )
-def test_backend_rejects_cfg_parallel_with_model_parallel(sp_world_size, tp_world_size):
-    """CFG shards cannot synchronize Cache-DiT decisions, so reject hybrid CFG+SP/TP."""
+def test_backend_rejects_cfg_parallel_with_model_parallel(sp_world_size, tp_world_size, fs_world_size):
+    """Shard collectives cannot diverge across CFG branches, so reject hybrid CFG+SP/TP/HSDP."""
     pipeline_cls = type("FakeCfgParallelPipeline", (), {})
     pipeline = pipeline_cls()
     pipeline.transformer = Mock()
@@ -408,11 +417,16 @@ def test_backend_rejects_cfg_parallel_with_model_parallel(sp_world_size, tp_worl
     backend = CacheDiTBackend(DiffusionCacheConfig())
     with (
         patch.dict(cd_backend.backend.CUSTOM_DIT_ENABLERS, {pipeline_cls.__name__: enabler}),
-        _cfg_parallel(2, sp_world_size=sp_world_size, tp_world_size=tp_world_size),
+        _cfg_parallel(
+            2,
+            sp_world_size=sp_world_size,
+            tp_world_size=tp_world_size,
+            fs_world_size=fs_world_size,
+        ),
     ):
         with pytest.raises(
             ValueError,
-            match="does not support CFG parallelism combined with sequence or tensor parallelism",
+            match="does not support CFG parallelism combined with",
         ):
             backend.enable(pipeline)
     enabler.assert_not_called()
@@ -428,12 +442,38 @@ def test_enable_cache_for_dit_rejects_cfg_parallel_with_model_parallel(mock_cach
         _cfg_parallel(2, sp_world_size=2),
         pytest.raises(
             ValueError,
-            match="does not support CFG parallelism combined with sequence or tensor parallelism",
+            match="does not support CFG parallelism combined with",
         ),
     ):
         cd_backend.enable_cache_for_dit(Mock(), SAMPLE_CACHE_CONFIG, get_pipeline_transformer=lambda pipeline: Mock())
 
     mock_cache_dit.enable_cache.assert_not_called()
+
+
+@patch("vllm_omni.diffusion.cache.cachedit.backend.cache_dit")
+def test_enable_cache_for_dit_allows_hsdp_without_cfg_parallel(mock_cache_dit):
+    block_adapter = SimpleNamespace(has_separate_cfg=True)
+    with _cfg_parallel(1, fs_world_size=2):
+        cd_backend.enable_cache_for_dit(
+            Mock(),
+            SAMPLE_CACHE_CONFIG,
+            block_adapter=block_adapter,
+            get_pipeline_transformer=lambda pipeline: Mock(),
+        )
+
+    mock_cache_dit.enable_cache.assert_called_once()
+    assert mock_cache_dit.enable_cache.call_args.args[0] is block_adapter
+    assert block_adapter.has_separate_cfg is True
+
+
+def test_get_fully_shard_world_size_reflects_group_initialization(monkeypatch):
+    from vllm_omni.diffusion.distributed import parallel_state as diffusion_parallel_state
+
+    monkeypatch.setattr(diffusion_parallel_state, "_FS", None)
+    assert diffusion_parallel_state.get_fully_shard_world_size() == 1
+
+    monkeypatch.setattr(diffusion_parallel_state, "_FS", SimpleNamespace(world_size=2))
+    assert diffusion_parallel_state.get_fully_shard_world_size() == 2
 
 
 @pytest.mark.parametrize("has_transformer_2", [False, True])
