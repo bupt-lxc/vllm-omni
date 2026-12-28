@@ -1753,7 +1753,6 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             failed_kv_load_req_ids
             or spec_decode_tokens
             or getattr(self, "kv_transfer_criteria", None)
-            or getattr(self, "_native_resumable", False)
             or getattr(self, "is_mm_encoder_only", False)
             or num_nans_in_logits is not None
             or prompt_logprobs_dict
@@ -1887,6 +1886,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             pre_updated = None
             if (
                 fast_decode
+                and not native_resumable_output
                 and generated_token_ids
                 and not output_is_stale
                 and not (self._hold_payloadless_outputs and not mm_output)

@@ -17,6 +17,7 @@ from tests.core.sched.test_omni_ar_scheduler_logprobs import (
     _Request,
 )
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler
+from vllm_omni.core.sched.output import OmniChunkCommit
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -24,17 +25,27 @@ EOS = 99
 AUDIO = torch.arange(6, dtype=torch.float32)
 
 
-def _run(spec_decode_tokens: dict) -> tuple[list, dict[str, _Request], SimpleNamespace]:
+def _run(
+    spec_decode_tokens: dict,
+    *,
+    native_resumable: bool = False,
+    resumable: bool = True,
+) -> tuple[list, dict[str, _Request], SimpleNamespace]:
     requests = [_Request(f"r{i}") for i in range(4)]
     for request in requests:
         request.sampling_params = SimpleNamespace(num_logprobs=None)
+        request.resumable = resumable
         request.num_computed_tokens = 10
         request.num_in_flight_tokens = 1
     # r3 is still being decoded but its output belongs to a later segment.
     requests[3].num_stale_output_tokens = 1
     requests[3].drop_stale_output = True
     scheduler = _make_scheduler_stub(requests)
+    if native_resumable:
+        scheduler._native_resumable = True
+        scheduler._pending_chunk_commits = []
     calls: list[str] = []
+    general_helper_calls: list[str] = []
 
     def update_request(request, token_ids):
         calls.append(request.request_id)
@@ -44,6 +55,9 @@ def _run(spec_decode_tokens: dict) -> tuple[list, dict[str, _Request], SimpleNam
         return token_ids, False
 
     _bind_request_lifecycle(scheduler, update_request=update_request)
+    scheduler._process_kv_transfer_trigger = lambda request, _tokens: (
+        general_helper_calls.append(request.request_id) or False
+    )
     scheduler_output = SimpleNamespace(
         num_scheduled_tokens={request.request_id: 1 for request in requests},
         scheduled_spec_decode_tokens=spec_decode_tokens,
@@ -66,7 +80,7 @@ def _run(spec_decode_tokens: dict) -> tuple[list, dict[str, _Request], SimpleNam
     return (
         list(outputs[0].outputs),
         {request.request_id: request for request in requests},
-        SimpleNamespace(scheduler=scheduler, calls=calls),
+        SimpleNamespace(scheduler=scheduler, calls=calls, general_helper_calls=general_helper_calls),
     )
 
 
@@ -89,13 +103,18 @@ def _fields(output) -> tuple:
     )
 
 
-def test_fast_decode_matches_the_general_path():
-    fast_outputs, fast_requests, fast = _run({})
+@pytest.mark.parametrize(("native_resumable", "resumable"), [(False, True), (True, False)])
+def test_fast_decode_matches_the_general_path(native_resumable, resumable):
+    fast_outputs, fast_requests, fast = _run({}, native_resumable=native_resumable, resumable=resumable)
     # Any scheduled spec token sends the whole step down the general path.
-    general_outputs, general_requests, general = _run({"elsewhere": [1]})
+    general_outputs, general_requests, general = _run(
+        {"elsewhere": [1]}, native_resumable=native_resumable, resumable=resumable
+    )
 
     assert [_fields(o) for o in fast_outputs] == [_fields(o) for o in general_outputs]
     assert fast.calls == general.calls == ["r0", "r1", "r2"]
+    assert fast.general_helper_calls == []
+    assert general.general_helper_calls == ["r0", "r2"]
     for req_id in fast_requests:
         a, b = fast_requests[req_id], general_requests[req_id]
         assert (a.status, a.output_token_ids, a.num_in_flight_tokens, a.num_stale_output_tokens) == (
@@ -105,10 +124,76 @@ def test_fast_decode_matches_the_general_path():
             b.num_stale_output_tokens,
         )
     assert fast.scheduler.finished_req_ids == general.scheduler.finished_req_ids == {"r1"}
+    if native_resumable:
+        assert fast.scheduler._pending_chunk_commits == general.scheduler._pending_chunk_commits == []
     by_id = {o.request_id: o for o in fast_outputs}
     assert by_id["r1"].finish_reason is FinishReason.STOP
     assert by_id["r0"].multimodal_output["model_outputs"] is AUDIO
     assert "r3" not in by_id
+
+
+def test_native_resumable_mixed_batch_and_sticky_sender():
+    requests = [_Request("normal"), _Request("resumable")]
+    for request in requests:
+        request.sampling_params = SimpleNamespace(num_logprobs=None)
+        request.num_computed_tokens = 10
+        request.num_in_flight_tokens = 1
+    requests[0].resumable = False
+    requests[1].resumable = True
+    scheduler = _make_scheduler_stub(requests)
+    scheduler._native_resumable = True
+    scheduler._pending_chunk_commits = []
+    general_calls: list[str] = []
+    _bind_request_lifecycle(
+        scheduler,
+        update_request=lambda request, token_ids: (
+            (setattr(request, "status", RequestStatus.FINISHED_STOPPED) or token_ids, True)
+            if token_ids[-1] == EOS
+            else (token_ids, False)
+        ),
+    )
+    scheduler._process_kv_transfer_trigger = lambda request, _tokens: general_calls.append(request.request_id) or False
+
+    def step(sampled_by_req: dict[str, list[int]]) -> dict[str, list[int]]:
+        for request in requests:
+            request.num_in_flight_tokens = 1
+        scheduler_output = SimpleNamespace(
+            num_scheduled_tokens={request_id: 1 for request_id in sampled_by_req},
+            scheduled_spec_decode_tokens={},
+            num_invalid_spec_tokens=0,
+        )
+        model_runner_output = SimpleNamespace(
+            sampled_token_ids=[sampled_by_req[request.request_id] for request in requests],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=None,
+            multimodal_outputs=[{} for _ in requests],
+            num_nans_in_logits=None,
+            kv_connector_output=None,
+            cudagraph_stats=None,
+            req_ids=[request.request_id for request in requests],
+            routed_experts=None,
+        )
+        outputs = OmniARScheduler.update_from_output(scheduler, scheduler_output, model_runner_output)
+        return {output.request_id: list(output.new_token_ids) for output in outputs[0].outputs}
+
+    assert step({"normal": [5], "resumable": [6]}) == {"normal": [5], "resumable": [6]}
+    assert general_calls == ["resumable"]
+    assert getattr(requests[0], "_omni_native_resumable_sender", False) is False
+    assert requests[1]._omni_native_resumable_sender is True
+
+    requests[1].resumable = False
+    assert step({"normal": [7], "resumable": [8]}) == {"normal": [7], "resumable": [8]}
+    assert general_calls == ["resumable", "resumable"]
+
+    assert step({"normal": [9], "resumable": [EOS]}) == {"normal": [9], "resumable": [EOS]}
+    assert general_calls == ["resumable", "resumable"]
+    assert scheduler.finished_req_ids == {"resumable"}
+    assert scheduler._pending_chunk_commits == [
+        OmniChunkCommit("resumable", [6]),
+        OmniChunkCommit("resumable", [8]),
+        OmniChunkCommit("resumable", [EOS], request_finished=True),
+    ]
 
 
 def test_fast_decode_forwards_action_capture():
@@ -276,7 +361,7 @@ def test_withheld_token_only_step_stays_withheld_without_capture(monkeypatch) ->
 
 
 def test_capture_step_is_emitted_on_the_general_arm_when_per_step_outputs_are_withheld(monkeypatch) -> None:
-    """A resumable speech stage never takes the fast arm; capture still forbids dropping the step."""
+    """A resumable request on a resumable speech stage stays on the general arm; capture still forbids dropping the step."""
     import vllm_omni.core.sched.omni_ar_scheduler as module
 
     monkeypatch.setattr(module, "_should_emit_engine_output", lambda *args, **kwargs: False)
