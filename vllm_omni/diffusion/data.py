@@ -1702,6 +1702,12 @@ class OmniDiffusionConfig:
         from vllm_omni.diffusion.weight_management.startup import is_unified
 
         offload_strategy = OffloadStrategy.NONE if is_unified(self) else materialize_legacy_offload_flags(self)
+        if self.parallel_config.vae_patch_parallel_size > 1 and uses_rank_local_dp_concurrency(self):
+            raise ValueError(
+                "vae_patch_parallel_size > 1 cannot be combined with rank-local DP concurrency: "
+                "distributed VAE collectives span WORLD and would mix latents across independent "
+                "rank-local DP requests. Set vae_patch_parallel_size=1 or use rank-local weight transfer."
+            )
         # Match vLLM's config flow: parse entrypoint shorthands before the
         # config object is built, and keep a single runtime truth source.
         self.diffusion_attention_config = build_attention_config(self.diffusion_attention_config)
