@@ -8,7 +8,9 @@ import torch
 from torch import nn
 
 from vllm_omni.diffusion.hooks import HookRegistry
+from vllm_omni.diffusion.offloader import sequential_backend
 from vllm_omni.diffusion.offloader.base import OffloadConfig, OffloadStrategy
+from vllm_omni.diffusion.offloader.module_residency import PinnedModuleStager
 from vllm_omni.diffusion.offloader.offload_plan import OffloadPlan
 from vllm_omni.diffusion.offloader.sequential_backend import (
     ModelLevelOffloadBackend,
@@ -538,6 +540,157 @@ def test_default_sequential_offload_releases_device_storage(accelerator_device) 
     assert all(parameter.device.type == "cpu" for parameter in dit.parameters())
 
     remove_sequential_offload([dit, encoder])
+
+
+@pytest.mark.parametrize("retain_device_storage", [False, True])
+def test_stager_resident_pre_forward_fast_path(monkeypatch, mocker, retain_device_storage):
+    from tests.diffusion.offloader.helpers import patch_offload_runtime
+
+    patch_offload_runtime(monkeypatch, current_omni_platform)
+    synchronize = mocker.patch.object(current_omni_platform, "synchronize")
+    get_free_memory = mocker.patch.object(current_omni_platform, "get_free_memory", return_value=0)
+    debug_enabled = mocker.patch.object(sequential_backend.logger, "isEnabledFor", return_value=False)
+    dit = nn.Linear(4, 4)
+    encoder = nn.Linear(4, 4)
+    stager = None if retain_device_storage else PinnedModuleStager(dit, torch.device("cpu"), pin_memory=False)
+    dit_hook = SequentialOffloadHook(
+        [encoder], torch.device("cpu"), pin_memory=False, persistent_staging=retain_device_storage, stager=stager
+    )
+    encoder_hook = SequentialOffloadHook([dit], torch.device("cpu"), pin_memory=False)
+    HookRegistry.get_or_create(dit).register_hook(SequentialOffloadHook._HOOK_NAME, dit_hook)
+    HookRegistry.get_or_create(encoder).register_hook(SequentialOffloadHook._HOOK_NAME, encoder_hook)
+    x = torch.ones(1, 4)
+    try:
+        expected = dit(x)
+        assert synchronize.call_count == 1
+        get_free_memory.assert_not_called()
+
+        synchronize.reset_mock()
+        debug_enabled.return_value = True
+        torch.testing.assert_close(dit(x), expected)
+        synchronize.assert_not_called()
+        get_free_memory.assert_not_called()
+
+        debug_enabled.return_value = False
+        synchronize.reset_mock()
+        encoder(x)
+        assert synchronize.call_count == 2
+        get_free_memory.assert_not_called()
+
+        debug_enabled.return_value = True
+        synchronize.reset_mock()
+        torch.testing.assert_close(dit(x), expected)
+        assert synchronize.call_count == 1
+        get_free_memory.assert_called_once_with()
+
+        synchronize.reset_mock()
+        get_free_memory.reset_mock()
+        torch.testing.assert_close(dit(x), expected)
+        synchronize.assert_not_called()
+        get_free_memory.assert_not_called()
+    finally:
+        remove_sequential_offload([dit, encoder])
+
+
+def test_plain_move_params_fast_path_and_external_invalidations(mocker, accelerator_device):
+    synchronize = mocker.patch.object(current_omni_platform, "synchronize")
+    empty_cache = mocker.patch.object(current_omni_platform, "empty_cache")
+    get_free_memory = mocker.patch.object(current_omni_platform, "get_free_memory", return_value=0)
+    debug_enabled = mocker.patch.object(sequential_backend.logger, "isEnabledFor", return_value=False)
+    dit = nn.Linear(4, 4)
+    encoder_a = nn.Linear(4, 4)
+    encoder_a.register_buffer("empty_state", torch.empty(0))
+    encoder_b = nn.Linear(4, 4)
+    apply_sequential_offload([dit], [encoder_a, encoder_b], accelerator_device, pin_memory=True)
+    x = torch.ones(1, 4, device=accelerator_device)
+    try:
+        expected = dit(x)
+        assert synchronize.call_count == 1
+        get_free_memory.assert_not_called()
+        assert not SequentialOffloadHook._move_params(dit, torch.device(accelerator_device.type))
+
+        synchronize.reset_mock()
+        empty_cache.reset_mock()
+        pin_memory = mocker.spy(torch.Tensor, "pin_memory")
+        debug_enabled.return_value = True
+        torch.testing.assert_close(dit(x), expected)
+        synchronize.assert_not_called()
+        empty_cache.assert_not_called()
+        get_free_memory.assert_not_called()
+        pin_memory.assert_not_called()
+
+        encoder_a.to(accelerator_device)
+        encoder_b.to(accelerator_device)
+        dit.bias = nn.Parameter(dit.bias.detach().to("cpu"))
+        dit.register_buffer("dynamic_state", torch.ones(4))
+        synchronize.reset_mock()
+        empty_cache.reset_mock()
+        debug_enabled.return_value = True
+        torch.testing.assert_close(dit(x), expected)
+        assert synchronize.call_count == 1
+        assert empty_cache.call_count == 2
+        get_free_memory.assert_called_once_with()
+        assert all(
+            tensor.device.type == "cpu"
+            for encoder in (encoder_a, encoder_b)
+            for tensor in (*encoder.parameters(), *encoder.buffers())
+        )
+        assert dit.bias.device == accelerator_device
+        assert dit.dynamic_state.device == accelerator_device
+
+        synchronize.reset_mock()
+        empty_cache.reset_mock()
+        get_free_memory.reset_mock()
+        torch.testing.assert_close(dit(x), expected)
+        synchronize.assert_not_called()
+        empty_cache.assert_not_called()
+        get_free_memory.assert_not_called()
+
+        encoder_b.to(accelerator_device)
+        synchronize.reset_mock()
+        empty_cache.reset_mock()
+        debug_enabled.return_value = False
+        dit(x)
+        assert synchronize.call_count == 1
+        assert encoder_b.weight.device.type == "cpu"
+        assert empty_cache.call_count == 1
+        get_free_memory.assert_not_called()
+
+        synchronize.reset_mock()
+        empty_cache.reset_mock()
+        debug_enabled.return_value = True
+        dit(x)
+        synchronize.assert_not_called()
+        empty_cache.assert_not_called()
+        get_free_memory.assert_not_called()
+    finally:
+        remove_sequential_offload([dit, encoder_a, encoder_b])
+
+
+def test_stager_offload_pending_recovers_on_next_pre_forward(monkeypatch, mocker):
+    from tests.diffusion.offloader.helpers import patch_offload_runtime
+
+    patch_offload_runtime(monkeypatch, current_omni_platform)
+    synchronize = mocker.patch.object(
+        current_omni_platform, "synchronize", side_effect=[RuntimeError("delayed device error"), None, None]
+    )
+    mocker.patch.object(current_omni_platform, "empty_cache")
+    dit = nn.Linear(2, 2)
+    stager = PinnedModuleStager(dit, torch.device("cpu"), pin_memory=False)
+    stager.load()
+    with pytest.raises(RuntimeError, match="delayed device error"):
+        stager.offload()
+    assert stager._offload_pending
+
+    dit_hook = SequentialOffloadHook([], torch.device("cpu"), pin_memory=False, stager=stager)
+    HookRegistry.get_or_create(dit).register_hook(SequentialOffloadHook._HOOK_NAME, dit_hook)
+    try:
+        dit_hook.pre_forward(dit)
+        assert not stager._offload_pending
+        assert stager.loaded
+        assert synchronize.call_count == 3
+    finally:
+        remove_sequential_offload([dit])
 
 
 @pytest.mark.parametrize(

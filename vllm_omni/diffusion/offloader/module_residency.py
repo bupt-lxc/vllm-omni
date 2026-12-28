@@ -594,17 +594,17 @@ class PinnedModuleStager:
         self.loaded = False
         self._release_cache(force=True)
 
-    def load(self) -> None:
+    def load(self) -> bool:
         if self._offload_pending:
             self.offload(force_cache_release=True)
         if self.loaded:
-            return
+            return False
         if self._device_storages:
             # Storage retained from a previous load still holds the immutable
             # weights; rebinding suffices, no H2D copy repeats.
             self._bind(self._device_storages)
             self.loaded = True
-            return
+            return True
         try:
             self._load_once()
         except torch.OutOfMemoryError:
@@ -619,10 +619,11 @@ class PinnedModuleStager:
         except BaseException:
             self._cleanup_failed_load()
             raise
+        return True
 
-    def offload(self, *, force_cache_release: bool = False) -> None:
+    def offload(self, *, force_cache_release: bool = False) -> bool:
         if not self.loaded:
-            return
+            return False
 
         self._offload_pending = True
         current_omni_platform.synchronize()
@@ -632,6 +633,7 @@ class PinnedModuleStager:
             self._device_storages.clear()
         self.loaded = False
         self._release_cache(force=force_cache_release)
+        return True
 
 
 __all__ = ["BoundedAllocatorCache", "PinnedModuleStager"]
