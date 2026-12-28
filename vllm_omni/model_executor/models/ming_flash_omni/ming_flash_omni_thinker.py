@@ -10,7 +10,7 @@
 import os
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import replace
-from typing import Annotated, Any
+from typing import Annotated, Any, get_type_hints
 
 import numpy as np
 import torch
@@ -123,6 +123,31 @@ class MingFlashOmniThinkerProcessingInfo(Qwen2VLProcessingInfo):
         # ``img2img`` is the serving-layer alias for a reference image in the
         # image-gen path; treated as a regular image by ``_MingMultiModalDataParser``.
         return {"image": None, "video": None, "audio": None, "img2img": 1}
+
+    def get_supported_mm_processor_kwargs(self) -> dict[str, set[str]]:
+        if "video" not in self.supported_mm_limits:
+            return super().get_supported_mm_processor_kwargs()
+
+        processor = self.get_hf_processor()
+        if getattr(processor, "video_processor", None) is not None:
+            return super().get_supported_mm_processor_kwargs()
+
+        processor_kwargs = get_type_hints(processor.valid_processor_kwargs)
+        supported = {"text_kwargs": set(processor_kwargs["text_kwargs"].__annotations__)}
+        vision_kwargs = set(processor.image_processor.valid_kwargs.__annotations__)
+        if "image" in self.supported_mm_limits:
+            supported["images_kwargs"] = vision_kwargs
+        supported["videos_kwargs"] = set(vision_kwargs)
+        if "audio" in self.supported_mm_limits:
+            supported["audio_kwargs"] = set(processor_kwargs["audio_kwargs"].__annotations__)
+        return supported
+
+    def _get_video_do_resize(self) -> bool:
+        if getattr(self.get_hf_processor(), "video_processor", None) is not None:
+            return super()._get_video_do_resize()
+
+        videos_kwargs = self._merge_and_resolve_mm_processor_kwargs({}).get("videos_kwargs", {})
+        return bool(videos_kwargs.get("do_resize", self.get_image_processor().do_resize))
 
     def get_mm_max_tokens_per_item(
         self,
