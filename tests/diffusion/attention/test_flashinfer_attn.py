@@ -370,6 +370,7 @@ def test_ensure_plan_flashinfer_mask_updates_and_captured_wrapper_lifecycle(monk
     impl._ensure_plan(key_a, mask_a)
     assert impl._wrapper.plan_calls == 1
     assert torch.equal(impl._mask_indptr, torch.tensor([0, 2, 4], dtype=torch.int32))
+    assert impl._wrapper._custom_mask_buf is not None
     packed_a = impl._wrapper._custom_mask_buf.clone()
     mask_b = mask_a.clone()
     mask_b[0, 0, 0] = False
