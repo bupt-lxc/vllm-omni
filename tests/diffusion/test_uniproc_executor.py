@@ -244,11 +244,13 @@ def _fatal_prefetch_engine(executor, monkeypatch):
 def test_fatal_request_preserves_error_before_polling_pending_prefetch(executor, monkeypatch):
     _, worker = executor
     engine, pending, stopped = _fatal_prefetch_engine(executor, monkeypatch)
+    streams = engine._out_streams.copy()
     engine._busy_loop()
-    result = engine._out_streams["A"].get_nowait()
+    result = streams["A"].get_nowait()
     assert result.error == "A failed" and result.error_status_code == 422
-    assert engine._out_streams["B"].get_nowait().error == str(EngineDeadError())
-    assert all(stream.empty() for stream in engine._out_streams.values())
+    assert streams["B"].get_nowait().error == str(EngineDeadError())
+    assert all(stream.empty() for stream in streams.values())
+    assert not engine._out_streams
     (task,) = pending
     assert isinstance(task.future.exception(timeout=0), EngineDeadError)
     assert [call.args[0] for call in worker.execute_method.call_args_list] == [
@@ -348,6 +350,8 @@ def test_fatal_queued_rpc_while_paused_stops_busy_loop(executor, monkeypatch):
     engine = _make_engine(exec_, monkeypatch, step=False)
     monkeypatch.setattr(exec_, "_device_is_usable", lambda: False)
     engine._scheduling_paused = True
+    emit_finished_outputs = MagicMock(wraps=engine._emit_finished_outputs)
+    monkeypatch.setattr(engine, "_emit_finished_outputs", emit_finished_outputs)
     task = engine._submit_rpc("synchronize_device", None, (), None, 0)
 
     def fail_rpc(method, *args, **kwargs):
@@ -363,14 +367,109 @@ def test_fatal_queued_rpc_while_paused_stops_busy_loop(executor, monkeypatch):
     assert not thread.is_alive()
     assert engine._shutdown_complete
     assert isinstance(task.future.exception(timeout=0), RuntimeError)
+    emit_finished_outputs.assert_not_called()
     with pytest.raises(EngineDeadError):
         engine.collective_rpc("synchronize_device", timeout=0)
     worker.shutdown.assert_called_once_with()
 
 
+def test_busy_loop_stops_rpc_drain_after_stop_event(executor, monkeypatch):
+    exec_, worker = executor
+    engine = _make_engine(exec_, monkeypatch, step=False)
+    first = engine._submit_rpc("first_rpc", None, (), None, 0)
+    second = engine._submit_rpc("second_rpc", None, (), None, 0)
+
+    def stop_after_first(method, *args):
+        engine.stop_event.set()
+        return None
+
+    worker.execute_method.side_effect = stop_after_first
+    engine._busy_loop()
+    assert [call.args[0] for call in worker.execute_method.call_args_list] == ["first_rpc"]
+    assert first.future.result(timeout=0) is None
+    assert str(second.future.exception(timeout=0)) == "DiffusionEngine is shutting down."
+
+
+def test_fatal_submit_interaction_skips_streaming_cleanup_guard(executor, monkeypatch):
+    exec_, worker = executor
+    engine = _make_engine(exec_, monkeypatch, step=False)
+    monkeypatch.setattr(exec_, "_device_is_usable", lambda: False)
+    request = OmniDiffusionRequest(
+        prompt="test",
+        request_id="interaction-request",
+        sampling_params=OmniDiffusionSamplingParams(num_inference_steps=1),
+    )
+    engine._add_prepared_request(request)
+    task = engine._submit_rpc(
+        "submit_interaction",
+        None,
+        (request.request_id, {"event_id": "event"}),
+        None,
+        0,
+    )
+    get_request_state = engine.scheduler.get_request_state
+
+    def guarded_get_request_state(request_id):
+        assert not engine.stop_event.is_set()
+        return get_request_state(request_id)
+
+    monkeypatch.setattr(engine.scheduler, "get_request_state", guarded_get_request_state)
+    worker.execute_method.side_effect = RuntimeError("fatal worker rpc")
+
+    engine._process_rpc_queue()
+
+    assert engine.stop_event.is_set()
+    assert str(task.future.exception(timeout=0)) == "fatal worker rpc"
+
+
+@pytest.mark.parametrize("step", [False, True])
+def test_fatal_queued_rpc_after_forward_skips_emit(executor, monkeypatch, step):
+    exec_, worker = executor
+    engine = _make_engine(exec_, monkeypatch, step=step)
+    monkeypatch.setattr(exec_, "_device_is_usable", lambda: False)
+    request = OmniDiffusionRequest(
+        prompt="test",
+        request_id="step-request" if step else "request-request",
+        sampling_params=OmniDiffusionSamplingParams(num_inference_steps=2 if step else 1),
+    )
+    engine._add_prepared_request(request)
+    streams = engine._out_streams.copy()
+    emit_outputs = MagicMock(wraps=engine._emit_outputs)
+    monkeypatch.setattr(engine, "_emit_outputs", emit_outputs)
+    pending = []
+
+    def fail_after_forward(method, *args):
+        if step and method == "execute_stepwise":
+            pending.append(engine._submit_rpc("synchronize_device", None, (), None, 0))
+            return RunnerOutput(
+                request_id=request.request_id,
+                step_index=0,
+                finished=False,
+                result=DiffusionOutput(output="chunk", finished=False),
+            )
+        if not step and method == "execute_model":
+            pending.append(engine._submit_rpc("synchronize_device", None, (), None, 0))
+            return DiffusionOutput(output="final", finished=True)
+        if method == "synchronize_device":
+            raise RuntimeError("fatal worker rpc")
+        raise AssertionError(method)
+
+    worker.execute_method.side_effect = fail_after_forward
+    engine._busy_loop()
+
+    emit_outputs.assert_not_called()
+    output = streams[request.request_id].get_nowait()
+    assert output.error == "fatal worker rpc"
+    assert streams[request.request_id].empty()
+    assert not engine._out_streams
+    (task,) = pending
+    assert isinstance(task.future.exception(timeout=0), RuntimeError)
+
+
 def test_concurrent_close_after_fatal_shutdown_does_not_repeat_teardown(executor, monkeypatch):
     exec_, worker = executor
     engine, pending, stopped = _fatal_prefetch_engine(executor, monkeypatch)
+    streams = engine._out_streams.copy()
     running = threading.Event()
     release = threading.Event()
     shutdown = exec_.shutdown
@@ -409,7 +508,8 @@ def test_concurrent_close_after_fatal_shutdown_does_not_repeat_teardown(executor
     assert isinstance(task.future.exception(timeout=0), EngineDeadError)
     assert engine._rpc_queue.empty() and worker.execute_method.call_count == 3
     assert stopped == ["worker", "scheduler", "connector"]
-    assert engine._out_streams["A"].get_nowait().error == "A failed"
+    assert streams["A"].get_nowait().error == "A failed"
+    assert not engine._out_streams
 
 
 @pytest.mark.parametrize("fatal", [False, True])
@@ -455,11 +555,13 @@ def test_fatal_step_preserves_error_only_for_running_request(executor, monkeypat
         raise RuntimeError("failed denoise step")
 
     worker.execute_method.side_effect = fail_step
+    streams = engine._out_streams.copy()
     engine._busy_loop()
     assert worker.execute_method.call_count == 1 + int(cached)
-    assert engine._out_streams["running"].get_nowait().error == "failed denoise step"
-    assert engine._out_streams["waiting"].get_nowait().error == str(EngineDeadError())
-    assert all(stream.empty() for stream in engine._out_streams.values())
+    assert streams["running"].get_nowait().error == "failed denoise step"
+    assert streams["waiting"].get_nowait().error == str(EngineDeadError())
+    assert all(stream.empty() for stream in streams.values())
+    assert not engine._out_streams
     (task,) = pending
     assert isinstance(task.future.exception(timeout=0), EngineDeadError)
     with pytest.raises(EngineDeadError):
@@ -493,10 +595,12 @@ def test_fatal_step_preserves_errors_for_scheduled_wave(executor, monkeypatch):
         raise RuntimeError("failed denoise step")
 
     worker.execute_method.side_effect = fail_wave
+    streams = engine._out_streams.copy()
     engine._busy_loop()
-    assert engine._out_streams["a"].get_nowait().error == "failed denoise step"
-    assert engine._out_streams["b"].get_nowait().error == "failed denoise step"
-    assert engine._out_streams["waiting"].get_nowait().error == str(EngineDeadError())
+    assert streams["a"].get_nowait().error == "failed denoise step"
+    assert streams["b"].get_nowait().error == "failed denoise step"
+    assert streams["waiting"].get_nowait().error == str(EngineDeadError())
+    assert not engine._out_streams
     (task,) = pending
     assert isinstance(task.future.exception(timeout=0), EngineDeadError)
     assert worker.execute_method.call_count == 1

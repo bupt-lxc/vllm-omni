@@ -754,6 +754,8 @@ class DiffusionEngine:
         while not self.stop_event.is_set():
             self._process_aborts_queue()
             self._process_rpc_queue()
+            if self.stop_event.is_set():
+                break
             self._expire_streaming_idle()
             if self._scheduling_paused or self._playback_blocked() or not self.scheduler.has_requests():
                 # A paused/idle engine has no next wave to deliver an abort.
@@ -888,6 +890,8 @@ class DiffusionEngine:
                 with self._cv:
                     finished_req_ids = self.scheduler.update_from_output(sched_output, runner_output)
                 self._process_rpc_queue()
+                if self.stop_event.is_set():
+                    break
                 self._emit_outputs(
                     finished_req_ids,
                     sched_output.scheduled_request_ids,
@@ -1205,7 +1209,7 @@ class DiffusionEngine:
         Running these here means executor calls are naturally serialized
         against execute_fn() without any mutual-exclusion locking.
         """
-        while True:
+        while self.stop_event is None or not self.stop_event.is_set():
             try:
                 task = self._rpc_queue.get_nowait()
             except queue.Empty:
@@ -1218,7 +1222,8 @@ class DiffusionEngine:
                     request_id = task.args[0] if task.args else (task.kwargs or {})["request_id"]
                     interaction = task.args[1] if len(task.args) >= 2 else (task.kwargs or {}).get("interaction")
                     if (
-                        isinstance(interaction, dict)
+                        (self.stop_event is None or not self.stop_event.is_set())
+                        and isinstance(interaction, dict)
                         and isinstance(interaction.get("event_id"), str)
                         and self.scheduler.get_request_state(request_id) is task.interaction_state
                     ):
@@ -1411,6 +1416,7 @@ class DiffusionEngine:
             while not self.abort_queue.empty():
                 self.abort_queue.get_nowait()
             streams = list(self._out_streams.items())
+            self._out_streams.clear()
             self._cv.notify_all()
 
         logger.error("Diffusion engine failed; stopping workers before releasing KV pages", exc_info=exc)
