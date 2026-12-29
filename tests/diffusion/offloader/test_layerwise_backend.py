@@ -181,6 +181,15 @@ class _MultiBlockModel(nn.Module):
         self.single_transformer_blocks = nn.ModuleList([_DummyBlock() for _ in range(num_single)])
 
 
+class _DottedPathModel(nn.Module):
+    _layerwise_offload_blocks_attrs = ["transformer.layers"]
+
+    def __init__(self, num_blocks: int = 2):
+        super().__init__()
+        self.transformer = nn.Module()
+        self.transformer.layers = nn.ModuleList([_DummyBlock() for _ in range(num_blocks)])
+
+
 class _EmptyBlocksModel(nn.Module):
     _layerwise_offload_blocks_attrs = ["blocks"]
 
@@ -225,6 +234,18 @@ class TestGetBlocksFromDit:
         assert set(attr_names) == {"transformer_blocks", "single_transformer_blocks"}
         assert len(blocks) == 5
         assert all(isinstance(b, _DummyBlock) for b in blocks)
+
+    def test_get_blocks_from_dit_dotted_path(self):
+        model = _DottedPathModel(num_blocks=3)
+        assert get_blocks_from_dit(model) == (["transformer.layers"], list(model.transformer.layers))
+
+        model.transformer = None
+
+        with pytest.raises(
+            AttributeError,
+            match="Attribute 'transformer.layers' declared in _layerwise_offload_blocks_attrs does not exist",
+        ):
+            get_blocks_from_dit(model)
 
     def test_get_blocks_from_dit_empty_blocks(self):
         model = _EmptyBlocksModel()

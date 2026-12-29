@@ -17,6 +17,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from functools import partial
+from operator import attrgetter
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import torch
@@ -122,6 +123,27 @@ if TYPE_CHECKING:
     from vllm_omni.inputs.data import OmniInteractionPrompt
 
 logger = init_logger(__name__)
+
+
+def _resolve_attr_path(root: Any, attr_name: str) -> tuple[Any, str, Any] | None:
+    if not isinstance(attr_name, str) or not attr_name or any(not part for part in attr_name.split(".")):
+        return None
+
+    parent_path, separator, leaf_name = attr_name.rpartition(".")
+    if separator:
+        try:
+            parent = attrgetter(parent_path)(root)
+        except AttributeError:
+            return None
+        if parent is None:
+            return None
+    else:
+        parent = root
+
+    target = getattr(parent, leaf_name, None)
+    if target is None:
+        return None
+    return parent, leaf_name, target
 
 
 def _dit_any_rank_failed(local_failed: bool) -> bool:
@@ -352,15 +374,52 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         transformer_attrs = getattr(self.pipeline, "_dit_modules", None)
         if not transformer_attrs:
             transformer_attrs = ("transformer", "transformer_2")
-        if all(getattr(self.pipeline, attr_name, None) is None for attr_name in transformer_attrs):
+        resolved_targets: list[tuple[str, Any]] = []
+        for attr_name in transformer_attrs:
+            resolved = _resolve_attr_path(self.pipeline, attr_name)
+            if resolved is not None:
+                resolved_targets.append((attr_name, resolved[2]))
+        if not resolved_targets:
             logger.debug(
                 "Model runner: %s has no setup_compile(), _dit_modules or transformer attribute; "
                 "torch.compile is not applied.",
                 type(self.pipeline).__name__,
             )
             return
-        for attr_name in transformer_attrs:
+
+        unique_modules: dict[int, torch.nn.Module] = {}
+        for _, model in resolved_targets:
+            if isinstance(model, torch.nn.Module):
+                unique_modules[id(model)] = model
+        nested_module_ids: set[int] = set()
+        for other in unique_modules.values():
+            for submodule in other.modules():
+                if submodule is not other and id(submodule) in unique_modules:
+                    nested_module_ids.add(id(submodule))
+
+        compiled_by_id: dict[int, tuple[Any, Any]] = {}
+        for attr_name, model in resolved_targets:
+            model_id = id(model)
+            if model_id in nested_module_ids:
+                continue
+            if model_id in compiled_by_id:
+                _, compiled_model = compiled_by_id[model_id]
+                current = _resolve_attr_path(self.pipeline, attr_name)
+                if current is not None and compiled_model is not current[2]:
+                    try:
+                        setattr(current[0], current[1], compiled_model)
+                    except AttributeError as exc:
+                        logger.warning(
+                            "Model runner: could not update aliased transformer attribute %s: %s",
+                            attr_name,
+                            exc,
+                        )
+                continue
             self._compile_transformer(attr_name)
+            current = _resolve_attr_path(self.pipeline, attr_name)
+            compiled_model = current[2] if current is not None else model
+            compiled_by_id[model_id] = (model, compiled_model)
+            compiled_by_id[id(compiled_model)] = (model, compiled_model)
 
     def _compile_transformer(self, attr_name: str) -> None:
         """Compile a transformer attribute on the pipeline with torch.compile.
@@ -368,9 +427,10 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         A transformer may expose an ``inductor_compile_options`` dict to add
         Inductor options; options set here take precedence.
         """
-        model = getattr(self.pipeline, attr_name, None)
-        if model is None:
+        resolved = _resolve_attr_path(self.pipeline, attr_name)
+        if resolved is None:
             return
+        parent, leaf_name, model = resolved
 
         compile_kwargs: dict[str, Any] = {"dynamic": self.od_config.diffusion_compile_dynamic}
         graph_layer = None
@@ -409,7 +469,8 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                 compiled_model = model
             else:
                 compiled_model = regionally_compile(model, **compile_kwargs)
-            setattr(self.pipeline, attr_name, compiled_model)
+            if compiled_model is not model:
+                setattr(parent, leaf_name, compiled_model)
         except Exception as e:
             logger.warning(
                 "Model runner: %s torch.compile setup for %s failed before activation: %s. "
