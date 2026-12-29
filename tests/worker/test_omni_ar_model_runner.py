@@ -911,7 +911,7 @@ def test_async_output_takes_kv_results_once_before_failures(monkeypatch, failure
     monkeypatch.setattr(torch.accelerator, "set_stream", lambda _stream: None)
     kv_output = object()
     take_kv_transfer_results = MagicMock(side_effect=lambda value: setattr(value, "kv_connector_output", kv_output))
-    kwargs = {"take_kv_transfer_results": take_kv_transfer_results}
+    kwargs: dict[str, Any] = {"take_kv_transfer_results": take_kv_transfer_results}
     if failure == "synchronize":
         kwargs["copy_event"] = SimpleNamespace(
             record=lambda _s: None,

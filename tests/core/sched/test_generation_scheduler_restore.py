@@ -115,7 +115,7 @@ def test_generation_scheduler_schedules_kv_checksum_before_metadata_and_clears_p
     scheduler = _make_generation_scheduler(request)
     scheduler.connector = object()
     scheduler.kv_cache_manager.get_block_ids = lambda: ([1],)
-    events = []
+    events: list[tuple[object, ...]] = []
 
     def on_scheduled(output, requests):
         output.kv_checksums_to_send = {"prev": b"checksum"}

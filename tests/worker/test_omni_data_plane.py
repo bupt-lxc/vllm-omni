@@ -1220,8 +1220,10 @@ def test_native_worker_capacity_error_cache_and_tp_gates():
 def test_native_output_salvages_source_kv_on_failure(failure):
     kv_output = object()
     source = _Output(error=ValueError("inner failed") if failure in {"get_output", "salvage_error"} else None)
-    source.get_kv_connector_output = (
-        MagicMock(side_effect=RuntimeError("salvage failed")) if failure == "salvage_error" else lambda: kv_output
+    setattr(
+        source,
+        "get_kv_connector_output",
+        MagicMock(side_effect=RuntimeError("salvage failed")) if failure == "salvage_error" else lambda: kv_output,
     )
     plane = _bare_plane()
     if failure == "publish":

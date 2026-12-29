@@ -527,23 +527,27 @@ def test_sample_tokens_sync_takes_kv_results_in_order(device_type, sync_raises):
     output = OmniOutput(text_hidden_states=torch.empty(0), multimodal_outputs={})
     runner = _make_runner(output, num_reqs=1)
     runner.device = SimpleNamespace(type=device_type)
-    events = []
+    events: list[object] = []
 
     def synchronize():
         events.append("synchronize")
         if sync_raises:
             raise RuntimeError("sync failed")
 
+    def record_taker():
+        events.append(("taker", None))
+        return take_kv_transfer_results
+
+    def record_finalize(value):
+        events.append(("finalize", value))
+        return value
+
     runner.main_stream = SimpleNamespace(synchronize=synchronize)
     take_kv_transfer_results = MagicMock(side_effect=lambda value: events.append(("take", value)))
-    runner.kv_connector.transfer_results_taker = MagicMock(
-        side_effect=lambda: events.append(("taker", None)) or take_kv_transfer_results
-    )
+    runner.kv_connector.transfer_results_taker = MagicMock(side_effect=record_taker)
     runner.kv_connector.post_forward.side_effect = lambda _finished: events.append(("post", None))
     runner._reserve_native_data_plane_outputs = MagicMock(side_effect=lambda value: events.append(("reserve", value)))
-    runner._finalize_native_data_plane_output = MagicMock(
-        side_effect=lambda value: events.append(("finalize", value)) or value
-    )
+    runner._finalize_native_data_plane_output = MagicMock(side_effect=record_finalize)
 
     if sync_raises:
         with pytest.raises(RuntimeError, match="sync failed"):
