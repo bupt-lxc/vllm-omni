@@ -1681,6 +1681,7 @@ class DiffusionWorker:
 
         if level == 2 and self.model_runner is not None:
             self.model_runner.release_captured_graphs()
+            self._clear_flashinfer_workspaces()
             logger.info(f"[Worker {self.rank}] CUDA Graphs cleared.")
             model = self.model_runner.pipeline
             assert model is not None, "Pipeline not initialized"
@@ -1958,6 +1959,17 @@ class DiffusionWorker:
             logger.exception("Failed to shutdown diffusion KV connector")
         return lora_error
 
+    def _clear_flashinfer_workspaces(self) -> None:
+        try:
+            flashinfer_attn = sys.modules.get("vllm_omni.diffusion.attention.backends.flashinfer_attn")
+            if flashinfer_attn is not None:
+                worker_device = getattr(self, "device", None)
+                flashinfer_attn.clear_flashinfer_workspaces(
+                    worker_device if isinstance(worker_device, torch.device) else None
+                )
+        except Exception:
+            logger.exception("Failed to release FlashInfer attention workspaces")
+
     def shutdown(self) -> None:
         """Shutdown the worker and release process-global resources."""
         clear_process_weight_backend(owner=self)
@@ -1995,6 +2007,8 @@ class DiffusionWorker:
                 a2a_permute.clear_a2a_permute_workspaces()
         except Exception:
             logger.exception("Failed to release fused Ulysses symmetric-memory workspaces")
+
+        self._clear_flashinfer_workspaces()
 
         if unified_mode and owns_parallel:
             try:

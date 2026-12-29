@@ -10,6 +10,9 @@ This module tests the DiffusionWorker implementation:
 - shutdown: Releasing collective resources before process groups
 """
 
+import sys
+from types import SimpleNamespace
+
 import pytest
 import torch
 from pytest_mock import MockerFixture
@@ -333,6 +336,69 @@ class TestDiffusionWorkerShutdown:
         destroy = mocker.patch("vllm_omni.diffusion.worker.diffusion_worker.destroy_distributed_env")
         worker.shutdown()
         destroy.assert_called_once_with()
+
+    def test_clears_flashinfer_workspaces_before_process_groups(self, mocker: MockerFixture):
+        worker = DiffusionWorker.__new__(DiffusionWorker)
+        worker.model_runner = None
+        worker.device = torch.device("cuda", 0)
+        events = []
+
+        def raise_cleanup():
+            raise RuntimeError("cleanup failed")
+
+        def clear_flashinfer_workspaces(device):
+            events.append("flashinfer")
+            raise_cleanup()
+
+        flashinfer_attn = SimpleNamespace(
+            clear_flashinfer_workspaces=mocker.Mock(side_effect=clear_flashinfer_workspaces)
+        )
+        mocker.patch.dict(sys.modules, {"vllm_omni.diffusion.attention.backends.flashinfer_attn": flashinfer_attn})
+        mocker.patch(
+            "vllm_omni.diffusion.worker.diffusion_worker.destroy_distributed_env",
+            side_effect=lambda: events.append("process_groups"),
+        )
+
+        worker.shutdown()
+
+        assert events == ["flashinfer", "process_groups"]
+        flashinfer_attn.clear_flashinfer_workspaces.assert_called_once_with(worker.device)
+
+    def test_sleep_level_2_clears_flashinfer_workspaces_and_level_1_preserves_them(self, mocker: MockerFixture):
+        worker = DiffusionWorker.__new__(DiffusionWorker)
+        worker.rank = 0
+        worker.device = torch.device("cuda", 0)
+        worker.od_config = mocker.Mock()
+        worker.model_runner = mocker.Mock()
+        worker.model_runner._kv_receive_progress = None
+        worker.model_runner.pipeline = mocker.Mock()
+        worker.model_runner.pipeline.named_buffers.return_value = []
+        worker._sleep_saved_buffers = {}
+        events = []
+        worker.model_runner.release_captured_graphs.side_effect = lambda: events.append("release")
+        clear_flashinfer_workspaces = mocker.Mock(side_effect=lambda device: events.append("flashinfer"))
+        mocker.patch.dict(
+            sys.modules,
+            {
+                "vllm_omni.diffusion.attention.backends.flashinfer_attn": SimpleNamespace(
+                    clear_flashinfer_workspaces=clear_flashinfer_workspaces
+                )
+            },
+        )
+        allocator = mocker.patch("vllm_omni.diffusion.worker.diffusion_worker._get_mem_allocator_instance").return_value
+        allocator.get_current_usage.return_value = 0
+        mock_platform = mocker.patch("vllm_omni.diffusion.worker.diffusion_worker.current_omni_platform")
+        mock_platform.get_free_memory.return_value = 10 * 1024**3
+        mock_platform.get_device_total_memory.return_value = 80 * 1024**3
+        mocker.patch("vllm_omni.diffusion.worker.diffusion_worker.is_unified", return_value=False)
+
+        worker._sleep(1)
+        assert events == []
+        clear_flashinfer_workspaces.assert_not_called()
+
+        worker._sleep(2)
+        assert events == ["release", "flashinfer"]
+        clear_flashinfer_workspaces.assert_called_once_with(worker.device)
 
 
 @hardware_test(res={"cuda": "L4", "xpu": "B60"}, num_cards=1)
