@@ -366,6 +366,16 @@ def get_fs_group() -> GroupCoordinator:
     return _FS
 
 
+def is_fs_group_initialized() -> bool:
+    """Return whether the fully-sharded (HSDP shard) group has been created."""
+    return _FS is not None
+
+
+def get_fully_shard_world_size() -> int:
+    """Return world size for the fully-sharded (HSDP shard) group, or 1 when uninitialized."""
+    return get_fs_group().world_size if is_fs_group_initialized() else 1
+
+
 def get_hsdp_replicate_group() -> GroupCoordinator:
     assert _HSDP_REPLICATE is not None, "HSDP replicate group is not initialized"
     return _HSDP_REPLICATE

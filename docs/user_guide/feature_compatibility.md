@@ -78,8 +78,9 @@ python examples/offline_inference/image_to_image/image_edit.py \
 ```
 
 Cache-DiT is intentionally omitted from this combination: it rejects CFG
-parallelism combined with sequence or tensor parallelism. See
-[Incompatibilities](#incompatibilities) for the alternatives.
+parallelism combined with sequence parallelism, tensor parallelism, or HSDP
+parameter sharding. See [Incompatibilities](#incompatibilities) for the
+alternatives.
 
 ### 4. Hybrid Ulysses + Ring + Vae tiling
 
@@ -220,7 +221,7 @@ Constraints on the packed path:
 
 - **TeaCache + Cache-DiT**: These two cache methods cannot be used together. Only one cache backend can be active at a time. Attempting to enable both will result in an error.
 
-- **Cache-DiT + CFG-Parallel + Sequence/Tensor Parallelism**: The shared Cache-DiT backend rejects CFG parallelism combined with sequence or tensor parallelism for every Cache-DiT pipeline. Cache decisions are kept local to each CFG branch and are not synchronized across shards of that branch, so shards could choose different middle-block skips and leave collectives unbalanced. It raises `ValueError` when `cfg_parallel_size > 1` together with `sequence_parallel_size > 1` or `tensor_parallel_size > 1`. Disable Cache-DiT or set `sequence_parallel_size=1` and `tensor_parallel_size=1`. CFG parallelism alone and sequence or tensor parallelism alone remain supported with Cache-DiT where the model supports them.
+- **Cache-DiT + CFG-Parallel + Sequence/Tensor/HSDP Sharding**: The shared Cache-DiT backend rejects CFG parallelism combined with sequence parallelism, tensor parallelism, or HSDP parameter sharding for every Cache-DiT pipeline. Cache decisions are kept local to each CFG branch and are not synchronized across shard collectives, so ranks could choose different middle-block skips and leave SP/TP or FSDP2 parameter all-gather collectives unbalanced. It raises `ValueError` when `cfg_parallel_size > 1` together with `sequence_parallel_size > 1`, `tensor_parallel_size > 1`, or `use_hsdp=True` and `hsdp_shard_size > 1`. Disable Cache-DiT or set `sequence_parallel_size=1`, `tensor_parallel_size=1`, and disable HSDP sharding (`use_hsdp=False`, or `hsdp_shard_size=1` with `hsdp_replicate_size=cfg_parallel_size`). CFG parallelism alone and sequence parallelism, tensor parallelism, or HSDP alone remain supported with Cache-DiT where the model supports them.
 
 ### Partial Support
 
