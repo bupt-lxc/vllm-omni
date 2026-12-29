@@ -54,10 +54,12 @@ def _run(
             return token_ids, True
         return token_ids, False
 
+    def record_general_trigger(request, _tokens):
+        general_helper_calls.append(request.request_id)
+        return False
+
     _bind_request_lifecycle(scheduler, update_request=update_request)
-    scheduler._process_kv_transfer_trigger = lambda request, _tokens: (
-        general_helper_calls.append(request.request_id) or False
-    )
+    scheduler._process_kv_transfer_trigger = record_general_trigger
     scheduler_output = SimpleNamespace(
         num_scheduled_tokens={request.request_id: 1 for request in requests},
         scheduled_spec_decode_tokens=spec_decode_tokens,
@@ -144,15 +146,18 @@ def test_native_resumable_mixed_batch_and_sticky_sender():
     scheduler._native_resumable = True
     scheduler._pending_chunk_commits = []
     general_calls: list[str] = []
-    _bind_request_lifecycle(
-        scheduler,
-        update_request=lambda request, token_ids: (
-            (setattr(request, "status", RequestStatus.FINISHED_STOPPED) or token_ids, True)
-            if token_ids[-1] == EOS
-            else (token_ids, False)
-        ),
-    )
-    scheduler._process_kv_transfer_trigger = lambda request, _tokens: general_calls.append(request.request_id) or False
+    def update_request(request, token_ids):
+        if token_ids[-1] == EOS:
+            request.status = RequestStatus.FINISHED_STOPPED
+            return token_ids, True
+        return token_ids, False
+
+    def record_general_call(request, _tokens):
+        general_calls.append(request.request_id)
+        return False
+
+    _bind_request_lifecycle(scheduler, update_request=update_request)
+    scheduler._process_kv_transfer_trigger = record_general_call
 
     def step(sampled_by_req: dict[str, list[int]]) -> dict[str, list[int]]:
         for request in requests:
