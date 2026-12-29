@@ -966,6 +966,7 @@ def test_propose_drafts_prepares_syncs_pcp_and_broadcasts_scheduled_slots(monkey
         slot_mappings_by_layer="slots",
         dp_sync_state=None,
     )
+
     def record_propose(*_, **__):
         events.append("propose")
         return proposed.clone()
