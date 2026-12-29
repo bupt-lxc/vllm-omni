@@ -170,6 +170,8 @@ class OmniRequestState(RequestState):
     # The orchestrator owns one output processor per logical stage, shared by its replicas.
     _duplex_audio_buffers = count(1)
     sent_tokens_offset: int
+    prompt: str | None
+    prompt_token_ids: list[int] | None
 
     def __init__(
         self,
