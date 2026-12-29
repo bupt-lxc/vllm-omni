@@ -224,8 +224,9 @@ class OmniRequestState(RequestState):
             self.streaming_input = not update.final
             if update.prompt:
                 self.prompt = (self.prompt + update.prompt) if self.prompt else update.prompt
-            self.prompt_token_ids = gc_untrack([*(self.prompt_token_ids or ()), *(update.prompt_token_ids or ())])
-            self.prompt_len = len(self.prompt_token_ids)
+            prompt_token_ids = gc_untrack([*(self.prompt_token_ids or ()), *(update.prompt_token_ids or ())])
+            self.prompt_token_ids = prompt_token_ids
+            self.prompt_len = len(prompt_token_ids)
             if self.stats is not None:
                 self.stats.arrival_time = update.arrival_time
             self.is_prefilling = True
