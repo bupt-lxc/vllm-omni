@@ -139,30 +139,53 @@ class DistributedVaeExecutor:
 
     def _pack_local_tiles(self, local_results, global_padding_shape, grid_spec, device, dtype):
         tile_tensor = torch.zeros(global_padding_shape, device=device, dtype=dtype)
-        meta_tensor = torch.full(
-            (global_padding_shape[0], len(grid_spec.split_dims) + 1), -1, device=device, dtype=self._control_dtype
-        )
+        meta_cols = len(grid_spec.split_dims) + 1
+        meta_rows = [[-1] * meta_cols for _ in range(global_padding_shape[0])]
         for idx, (tid, t_tensor) in enumerate(local_results):
-            meta_tensor[idx, 0] = tid
-            for i, dim in enumerate(grid_spec.split_dims):
-                meta_tensor[idx, i + 1] = t_tensor.shape[dim]
+            meta_rows[idx] = [int(tid), *(t_tensor.shape[dim] for dim in grid_spec.split_dims)]
             slices = tuple(slice(0, s) for s in t_tensor.shape)
             tile_tensor[idx][slices] = t_tensor
+        if meta_rows:
+            meta_tensor = torch.tensor(meta_rows, device=device, dtype=self._control_dtype)
+        else:
+            meta_tensor = torch.empty((0, meta_cols), device=device, dtype=self._control_dtype)
         return tile_tensor, meta_tensor
+
+    def _copy_meta_to_host(self, meta_gather):
+        meta_tensors = [meta_gather[r] for r in range(self.world_size)]
+        if not meta_tensors or not any(meta_src.shape[0] for meta_src in meta_tensors):
+            return [[] for _ in meta_tensors]
+        if len(meta_tensors) == 1:
+            return [meta_tensors[0].cpu().tolist()]
+        if meta_tensors[0].device.type != "cpu" and all(
+            meta_src.device == meta_tensors[0].device and meta_src.shape[1:] == meta_tensors[0].shape[1:]
+            for meta_src in meta_tensors[1:]
+        ):
+            meta_rows = torch.cat(meta_tensors, dim=0).cpu().tolist()
+            meta_rows_by_rank = []
+            offset = 0
+            for meta_src in meta_tensors:
+                count = meta_src.shape[0]
+                meta_rows_by_rank.append(meta_rows[offset : offset + count])
+                offset += count
+            return meta_rows_by_rank
+        return [meta_src.cpu().tolist() for meta_src in meta_tensors]
 
     def _unpack_tiles(self, meta_gather, tile_gather, grid_spec, tid_coord_map):
         coord_tensor_map = {}
+        meta_rows_by_rank = self._copy_meta_to_host(meta_gather)
         for r in range(self.world_size):
-            meta_src = meta_gather[r]
+            meta_rows = meta_rows_by_rank[r]
             tiles_src = tile_gather[r]
-            for idx in range(meta_src.shape[0]):
-                tid = int(meta_src[idx, 0])
+            for idx, meta_row in enumerate(meta_rows):
+                tid = meta_row[0]
                 if tid < 0:
                     continue
-                slices_list = [slice(None)] * tiles_src[idx].ndim
+                tile = tiles_src[idx]
+                slices_list = [slice(None)] * tile.ndim
                 for i, dim in enumerate(grid_spec.split_dims):
-                    slices_list[dim] = slice(0, int(meta_src[idx, i + 1]))
-                coord_tensor_map[tid_coord_map[tid]] = tiles_src[idx][tuple(slices_list)]
+                    slices_list[dim] = slice(0, meta_row[i + 1])
+                coord_tensor_map[tid_coord_map[tid]] = tile[tuple(slices_list)]
 
         return coord_tensor_map
 
