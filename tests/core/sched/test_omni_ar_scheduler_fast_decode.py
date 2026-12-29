@@ -146,6 +146,7 @@ def test_native_resumable_mixed_batch_and_sticky_sender():
     scheduler._native_resumable = True
     scheduler._pending_chunk_commits = []
     general_calls: list[str] = []
+
     def update_request(request, token_ids):
         if token_ids[-1] == EOS:
             request.status = RequestStatus.FINISHED_STOPPED
