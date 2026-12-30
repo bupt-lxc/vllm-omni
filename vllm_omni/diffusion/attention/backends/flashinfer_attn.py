@@ -29,6 +29,11 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+
+def _avoid_device_sync(tensor: torch.Tensor) -> bool:
+    return tensor.is_cuda and (torch.cuda.is_current_stream_capturing() or torch.cuda.get_sync_debug_mode() != 0)
+
+
 try:
     import flashinfer
     from flashinfer.prefill import BatchPrefillWithRaggedKVCacheWrapper
@@ -48,9 +53,9 @@ except Exception as e:
 # plan/run helpers are @torch.compiler.disable'd (a hard error under
 # fullgraph) and they reach functools.cache'd module loaders that open cubin
 # files. The single boundary op below makes every configuration opaque:
-# Dynamo sees one custom op, while the data-dependent all-keep mask elision,
-# the mask reject/SDPA-fallback decisions, the wrapper plan/run and the fp8
-# scale extraction all execute eagerly inside its body.
+# Dynamo sees one custom op, while optional all-keep mask elision, the mask
+# reject/SDPA-fallback decisions, the wrapper plan/run, and fp8 value
+# quantization all execute eagerly inside its body.
 #
 # Per-instance state travels as a CPU int64 token TENSOR, not an int: a
 # Python int argument would be baked into each compiled graph as a literal
@@ -116,9 +121,10 @@ if not hasattr(torch.ops.vllm_omni, "flashinfer_attention"):
         impl_token: torch.Tensor,
     ) -> torch.Tensor:
         impl = _lookup_impl_for_boundary_op(int(impl_token))
-        # Exact pre-boundary-op semantics: the all-keep elision runs first,
-        # then the causal/cute-dsl rejections inspect the *elided* mask, so an
-        # all-keep mask behaves exactly like no mask at all.
+        # All-keep elision runs before causal/cute-dsl rejections (when device
+        # syncs are allowed) so an all-keep mask behaves like no mask there.
+        # Non-causal fa2/fa3 skip elision to avoid per-call D2H syncs and keep
+        # masked CUDA graph plans stable across replays.
         custom_mask = None
         sdpa_reason: str | None = None
         if attn_mask is not None:
@@ -128,6 +134,7 @@ if not hasattr(torch.ops.vllm_omni, "flashinfer_attention"):
                     batch_size=query.shape[0],
                     qo_len=query.shape[1],
                     kv_len=key.shape[1],
+                    allow_elide=impl.causal or impl.flashinfer_backend == "cute-dsl",
                 )
             except ValueError:
                 if impl.backend_explicit:
@@ -363,6 +370,13 @@ class FlashInferAttentionImpl(AttentionImpl):
         softmax_scale: float
         has_custom_mask: bool
 
+    @dataclass
+    class _CapturedPlanState:
+        wrapper: object
+        qo_indptr: torch.Tensor | None
+        kv_indptr: torch.Tensor | None
+        mask_indptr: torch.Tensor | None
+
     def __init__(
         self,
         num_heads: int,
@@ -412,7 +426,13 @@ class FlashInferAttentionImpl(AttentionImpl):
         self._op_token = torch.tensor(self._op_handle, dtype=torch.int64, device="cpu")
         self._qo_indptr: torch.Tensor | None = None
         self._kv_indptr: torch.Tensor | None = None
+        self._mask_indptr: torch.Tensor | None = None
+        self._pack_bit_weights = 1 << torch.arange(8, device=self.device, dtype=torch.uint8)
         self._plan_key: FlashInferAttentionImpl._WrapperPlanKey | None = None
+        self._captured_wrappers: dict[
+            FlashInferAttentionImpl._WrapperPlanKey,
+            FlashInferAttentionImpl._CapturedPlanState,
+        ] = {}
 
         if self.dtype_qk is not None or self.dtype_vo is not None:
             logger.info_once(
@@ -476,20 +496,15 @@ class FlashInferAttentionImpl(AttentionImpl):
             raise ValueError(f"Unsupported {option_name}={dtype}; expected one of: {choices}")
         return dtype
 
-    @torch.compiler.disable
-    @staticmethod
-    def _extract_scalar(scalar_tensor: torch.Tensor):
-        return scalar_tensor.item()
-
     @staticmethod
     def _per_tensor_quantize(
         tensor: torch.Tensor,
         to_dtype: torch.dtype,
-    ) -> tuple[torch.Tensor, float]:
+    ) -> tuple[torch.Tensor, torch.Tensor | float]:
         if torch.finfo(to_dtype).bits == 8:
             scale_tensor = tensor.abs().amax().float().clamp_min(1e-6) / torch.finfo(to_dtype).max
             tensor = (tensor.float() * torch.reciprocal(scale_tensor)).to(to_dtype)
-            return tensor, FlashInferAttentionImpl._extract_scalar(scale_tensor)
+            return tensor, scale_tensor
         return tensor.to(to_dtype), 1.0
 
     @staticmethod
@@ -530,21 +545,28 @@ class FlashInferAttentionImpl(AttentionImpl):
 
     @staticmethod
     def _pack_mask_for_flashinfer(
-        attn_mask: torch.Tensor, batch_size: int, qo_len: int, kv_len: int
+        attn_mask: torch.Tensor,
+        batch_size: int,
+        qo_len: int,
+        kv_len: int,
+        *,
+        allow_elide: bool = True,
     ) -> torch.Tensor | None:
         """Convert a diffusion-style attn_mask into the boolean form
         FlashInfer's ``custom_mask`` expects (``True`` = keep).
 
         Returns either ``(qo_len, kv_len)`` (shared across the batch) or
-        ``(batch_size, qo_len, kv_len)`` (per-sample), or ``None`` when the
-        mask is all-keep (elide). Only boolean masks are handled here;
-        additive/float masks and shape mismatches raise ``ValueError`` because
-        an explicitly selected backend must not silently switch to SDPA.
+        ``(batch_size, qo_len, kv_len)`` (per-sample), or ``None`` when
+        all-keep elision is enabled and safe (no forbidden CUDA host sync).
+        Only boolean masks are handled here; additive/float masks and shape
+        mismatches raise ``ValueError`` because an explicitly selected backend
+        must not silently switch to SDPA.
         """
-        # ``mask.all()`` below is content-dependent: this must only run inside
-        # the boundary op or in eager code, never under Dynamo.
+        # ``mask.all()`` below is content-dependent and synchronizes CUDA
+        # masks back to the host, so skip it when elision is disabled or when
+        # CUDA stream capture / sync-debug mode forbids device-to-host syncs.
         mask = FlashInferAttentionImpl._validated_mask_view(attn_mask, batch_size, qo_len, kv_len)
-        if mask.all():
+        if allow_elide and not _avoid_device_sync(mask) and mask.all():
             return None
         # ``broadcast_to`` returns a non-contiguous view; materialize for the
         # kernel, which reads from GPU memory directly.
@@ -554,8 +576,12 @@ class FlashInferAttentionImpl(AttentionImpl):
     def _plan_wrapper(
         self,
         key: _WrapperPlanKey,
-        flat_mask: torch.Tensor | None,
+        flat_mask: torch.Tensor | None = None,
+        packed_custom_mask: torch.Tensor | None = None,
     ) -> None:
+        plan_kwargs = {}
+        if packed_custom_mask is not None:
+            plan_kwargs["packed_custom_mask"] = packed_custom_mask
         self._wrapper.plan(
             self._qo_indptr,
             self._kv_indptr,
@@ -571,35 +597,165 @@ class FlashInferAttentionImpl(AttentionImpl):
             # independent runtime dtypes even though plan() names this K/V.
             kv_data_type=key.k_dtype,
             o_data_type=key.o_dtype,
+            **plan_kwargs,
         )
 
     @torch.compiler.disable
     def _make_indptr(self, batch_size: int, sequence_length: int) -> torch.Tensor:
-        return (
+        indptr = (
             torch.arange(
                 batch_size + 1,
-                device=self.device,
+                device="cpu",
                 dtype=torch.int32,
             )
             * sequence_length
         )
+        if self.device.type == "cuda" and torch.cuda.is_available() and not torch.cuda.is_current_stream_capturing():
+            indptr = indptr.pin_memory()
+        return indptr
+
+    def _get_pack_bit_weights(self, device: torch.device) -> torch.Tensor:
+        weights = getattr(self, "_pack_bit_weights", None)
+        if weights is None or weights.device != device:
+            weights = 1 << torch.arange(8, device=device, dtype=torch.uint8)
+            self._pack_bit_weights = weights
+        return weights
+
+    def _pack_bool_mask_bits(self, custom_mask: torch.Tensor, batch_size: int) -> torch.Tensor:
+        if custom_mask.device != self.device:
+            if self.device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+                raise ValueError("FLASHINFER_ATTN cannot move custom_mask during CUDA graph capture")
+            custom_mask = custom_mask.to(self.device, non_blocking=True)
+        mask_dim = custom_mask.dim()
+        if mask_dim == 2:
+            flat_mask = custom_mask.reshape(1, -1)
+        elif mask_dim == 3:
+            flat_mask = custom_mask.reshape(batch_size, -1)
+        else:
+            raise ValueError(f"custom_mask must have 2 or 3 dimensions, got {mask_dim}")
+        pad = (-flat_mask.shape[1]) % 8
+        if pad:
+            flat_mask = torch.nn.functional.pad(flat_mask, (0, pad), value=False)
+        flat_mask = flat_mask.reshape(-1, 8)
+        packed = (flat_mask * self._get_pack_bit_weights(flat_mask.device)).sum(dim=-1, dtype=torch.uint8)
+        return packed.repeat(batch_size) if mask_dim == 2 else packed
+
+    def _is_flashinfer_wrapper(self) -> bool:
+        wrapper_cls = globals().get("BatchPrefillWithRaggedKVCacheWrapper")
+        return HAS_FLASHINFER and wrapper_cls is not None and isinstance(self._wrapper, wrapper_cls)
+
+    def _can_update_packed_mask_in_place(self, packed_mask: torch.Tensor) -> bool:
+        buf = getattr(self._wrapper, "_custom_mask_buf", None)
+        return (
+            isinstance(buf, torch.Tensor)
+            and buf.device == packed_mask.device
+            and buf.dtype == packed_mask.dtype
+            and buf.shape == packed_mask.shape
+        )
+
+    def _get_captured_wrappers(self) -> dict[_WrapperPlanKey, _CapturedPlanState]:
+        captured = getattr(self, "_captured_wrappers", None)
+        if captured is None:
+            captured = {}
+            self._captured_wrappers = captured
+        return captured
+
+    def _pin_current_wrapper(self, key: _WrapperPlanKey) -> None:
+        if self._is_flashinfer_wrapper() and self.device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+            self._get_captured_wrappers()[key] = self._CapturedPlanState(
+                wrapper=self._wrapper,
+                qo_indptr=self._qo_indptr,
+                kv_indptr=self._kv_indptr,
+                mask_indptr=getattr(self, "_mask_indptr", None),
+            )
+
+    def _plan_flashinfer_masked(
+        self,
+        key: _WrapperPlanKey,
+        custom_mask: torch.Tensor,
+        *,
+        allow_in_place: bool,
+    ) -> None:
+        packed_mask = self._pack_bool_mask_bits(custom_mask, key.batch_size)
+        if allow_in_place and self._can_update_packed_mask_in_place(packed_mask):
+            self._wrapper._custom_mask_buf.copy_(packed_mask)
+            return
+        if self.device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "FLASHINFER_ATTN cannot plan a new attention shape during CUDA graph capture; "
+                "run at least one eager warmup forward with the same shape and mask presence before capturing."
+            )
+        self._plan_wrapper(key, packed_custom_mask=packed_mask)
+        # FlashInfer's plan(packed_custom_mask=...) computes element-unit
+        # mask_indptr, while the prefill kernel indexes uint8 masks in bytes
+        # (ceil(qo_len * kv_len / 8) per batch entry).
+        self._mask_indptr = self._make_indptr(key.batch_size, (key.qo_len * key.kv_len + 7) // 8)
+        self._wrapper._mask_indptr_buf = self._mask_indptr.to(self.device, non_blocking=True)
 
     def _ensure_plan(
         self,
         key: _WrapperPlanKey,
-        flat_mask: torch.Tensor | None,
+        custom_mask: torch.Tensor | None,
     ) -> None:
         key_changed = key != self._plan_key
-        if not key_changed and flat_mask is None:
+        if not key_changed:
+            if custom_mask is None:
+                self._pin_current_wrapper(key)
+                return
+            if self._is_flashinfer_wrapper():
+                self._plan_flashinfer_masked(key, custom_mask, allow_in_place=True)
+                self._pin_current_wrapper(key)
+                return
+            if custom_mask.dim() == 2:
+                custom_mask = custom_mask.unsqueeze(0).expand(key.batch_size, -1, -1)
+            flat_mask = custom_mask.contiguous().view(-1)
+            self._plan_wrapper(key, flat_mask=flat_mask)
             return
 
-        if key_changed:
-            self._qo_indptr = self._make_indptr(key.batch_size, key.qo_len)
-            self._kv_indptr = self._make_indptr(key.batch_size, key.kv_len)
+        captured = self._get_captured_wrappers()
+        state = captured.get(key)
+        if state is not None:
+            self._wrapper = state.wrapper
+            self._qo_indptr = state.qo_indptr
+            self._kv_indptr = state.kv_indptr
+            self._mask_indptr = state.mask_indptr
+            self._plan_key = key
+            if custom_mask is not None and self._is_flashinfer_wrapper():
+                self._plan_flashinfer_masked(key, custom_mask, allow_in_place=True)
+            return
 
-        # A custom mask's contents may change without its shape changing, so
-        # copy/re-plan it for every masked invocation.
-        self._plan_wrapper(key, flat_mask)
+        if self.device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "FLASHINFER_ATTN cannot plan a new attention shape during CUDA graph capture; "
+                "run at least one eager warmup forward with the same shape and mask presence before capturing."
+            )
+
+        self._plan_key = None
+        # Keep wrappers bound to resident CUDA graphs immutable; allocate a new
+        # wrapper sharing the transient float workspace instead of overwriting
+        # captured plan metadata and indptr/mask buffers.
+        if self._is_flashinfer_wrapper() and any(state.wrapper is self._wrapper for state in captured.values()):
+            self._wrapper = BatchPrefillWithRaggedKVCacheWrapper(
+                self._workspace,
+                kv_layout="NHD",
+                backend=self.flashinfer_backend,
+            )
+        self._qo_indptr = self._make_indptr(key.batch_size, key.qo_len)
+        self._kv_indptr = self._make_indptr(key.batch_size, key.kv_len)
+        self._mask_indptr = None
+        if self._is_flashinfer_wrapper():
+            if custom_mask is not None:
+                self._plan_flashinfer_masked(key, custom_mask, allow_in_place=False)
+            else:
+                # FlashInfer's unmasked plan() leaves prior mask buffers intact.
+                self._wrapper._custom_mask_buf = None
+                self._wrapper._mask_indptr_buf = None
+                self._plan_wrapper(key)
+        else:
+            if custom_mask is not None and custom_mask.dim() == 2:
+                custom_mask = custom_mask.unsqueeze(0).expand(key.batch_size, -1, -1)
+            flat_mask = custom_mask.contiguous().view(-1) if custom_mask is not None else None
+            self._plan_wrapper(key, flat_mask=flat_mask)
         self._plan_key = key
 
     def _run_batch_prefill(
@@ -631,12 +787,6 @@ class FlashInferAttentionImpl(AttentionImpl):
         k, k_scale = self._per_tensor_quantize(k, self.dtype_qk or k.dtype)
         v, v_scale = self._per_tensor_quantize(v, self.dtype_vo or v.dtype)
 
-        flat_mask = None
-        if custom_mask is not None:
-            if custom_mask.dim() == 2:
-                custom_mask = custom_mask.unsqueeze(0).expand(batch_size, -1, -1)
-            flat_mask = custom_mask.contiguous().view(-1)
-
         self._ensure_plan(
             FlashInferAttentionImpl._WrapperPlanKey(
                 batch_size=batch_size,
@@ -653,9 +803,9 @@ class FlashInferAttentionImpl(AttentionImpl):
                 o_dtype=query.dtype,
                 causal=self.causal,
                 softmax_scale=self.softmax_scale,
-                has_custom_mask=flat_mask is not None,
+                has_custom_mask=custom_mask is not None,
             ),
-            flat_mask,
+            custom_mask,
         )
         out = self._run_wrapper(q, k, v, q_scale, k_scale, v_scale)
         out = out.reshape(batch_size, qo_len, num_q_heads, head_dim_vo)
@@ -667,28 +817,36 @@ class FlashInferAttentionImpl(AttentionImpl):
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
-        q_scale: float,
-        k_scale: float,
-        v_scale: float,
+        q_scale: torch.Tensor | float,
+        k_scale: torch.Tensor | float,
+        v_scale: torch.Tensor | float,
     ) -> torch.Tensor:
+        v_scale_tensor = isinstance(v_scale, torch.Tensor)
         try:
-            return self._wrapper.run(
+            out = self._wrapper.run(
                 query,
                 key,
                 value,
                 q_scale=q_scale,
                 k_scale=k_scale,
-                v_scale=v_scale,
+                v_scale=1.0 if v_scale_tensor else v_scale,
             )
         except NotImplementedError as _:
             # Older FlashInfer does not route scales for CuTeDSL backends.
             # Apply some scales manually.
-            if q_scale != 1.0 or k_scale != 1.0:
+            if (
+                isinstance(q_scale, torch.Tensor)
+                or isinstance(k_scale, torch.Tensor)
+                or q_scale != 1.0
+                or k_scale != 1.0
+            ):
                 raise NotImplementedError("FlashInfer/CuTeDSL backend doesn't support quantizing QK into FP8 yet.")
             out = self._wrapper.run(query, key, value)
-            if v_scale is not None and v_scale != 1.0:
+            if not v_scale_tensor and v_scale is not None and v_scale != 1.0:
                 out = out * v_scale
-            return out
+        if v_scale_tensor:
+            out = out * v_scale
+        return out
 
     def _sdpa_for_unsupported_mask(
         self,
