@@ -10,9 +10,17 @@ import torch
 from tests.helpers.mark import hardware_test
 from vllm_omni.diffusion.models.stable_audio_3.pipeline_stable_audio_3 import StableAudio3Pipeline
 from vllm_omni.diffusion.models.stable_audio_3.stable_audio_3_transformer import DiffusionTransformer, RMSNorm
+from vllm_omni.diffusion.offloader.block_discovery import get_blocks_from_dit
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
+
+
+@pytest.mark.cpu
+def test_stable_audio_3_dit_declares_dotted_layerwise_blocks():
+    dit = DiffusionTransformer(embed_dim=128, depth=2, num_heads=2)
+    assert DiffusionTransformer._layerwise_offload_blocks_attrs == ["transformer.layers"]
+    assert get_blocks_from_dit(dit) == (["transformer.layers"], list(dit.transformer.layers))
 
 
 @pytest.mark.cpu
