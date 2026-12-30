@@ -446,7 +446,7 @@ class OmniGenerationModelRunner(OmniGPUModelRunner):
         context_len: int = 0,
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
-    ) -> ModelRunnerOutput | IntermediateTensors | None:
+    ) -> ModelRunnerOutput | AsyncModelRunnerOutput | IntermediateTensors | None:
         prev_step_idle = self._prev_step_idle
         # Dummy forwards also break consecutive idle polls: their device work
         # may still be in flight when the next real idle step arrives.
@@ -474,9 +474,10 @@ class OmniGenerationModelRunner(OmniGPUModelRunner):
                 if prev_step_idle:
                     self._call_optional_model_hook("run_idle_prefetch")
                 empty_output = self.kv_connector.no_forward(scheduler_output)
-                return self._attach_native_data_plane_signals(
+                output = self._attach_native_data_plane_signals(
                     self._merge_ec_connector_no_forward(scheduler_output, empty_output)
                 )
+                return self.kv_connector.add_kv_checksums(output)
             # Handle async_chunk prompt_token_ids replacement for cached
             # requests BEFORE add/update — update the existing slot
             # in-place with the new chunk's tokens.
@@ -496,9 +497,10 @@ class OmniGenerationModelRunner(OmniGPUModelRunner):
                 if prev_step_idle:
                     self._call_optional_model_hook("run_idle_prefetch")
                 empty_output = self.kv_connector.no_forward(scheduler_output)
-                return self._attach_native_data_plane_signals(
+                output = self._attach_native_data_plane_signals(
                     self._merge_ec_connector_no_forward(scheduler_output, empty_output)
                 )
+                return self.kv_connector.add_kv_checksums(output)
 
         num_reqs = len(scheduler_output.num_scheduled_tokens)
         num_toks = scheduler_output.total_num_scheduled_tokens
@@ -525,9 +527,10 @@ class OmniGenerationModelRunner(OmniGPUModelRunner):
                 set(),
             )
             empty_output = self.kv_connector.no_forward(scheduler_output)
-            return self._attach_native_data_plane_signals(
+            output = self._attach_native_data_plane_signals(
                 self._merge_ec_connector_no_forward(scheduler_output, empty_output)
             )
+            return self.kv_connector.add_kv_checksums(output)
 
         if not dummy_run:
             assert batch_req_state is not None
@@ -704,7 +707,7 @@ class OmniGenerationModelRunner(OmniGPUModelRunner):
             self._reserve_native_data_plane_outputs(output)
             if not self._retains_state_across_chunks:
                 self._release_generation_slots(input_batch, keep=pending)
-            return async_output
+            return self.kv_connector.add_kv_checksums(async_output)
 
         # Non-CUDA execution keeps the synchronous materialization path. Final
         # generation stages publish audio only through multimodal_outputs.
@@ -715,7 +718,7 @@ class OmniGenerationModelRunner(OmniGPUModelRunner):
         ]
         if not self._retains_state_across_chunks:
             self._release_generation_slots(input_batch, keep=pending)
-        return self._finalize_native_data_plane_output(output)
+        return self.kv_connector.add_kv_checksums(self._finalize_native_data_plane_output(output))
 
     # ------------------------------------------------------------------
     # Helpers

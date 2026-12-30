@@ -68,7 +68,9 @@ def _make_runner(model_output, num_reqs=1, prompt_len=10):
         num_reqs=num_reqs, req_ids=[f"req-{i}" for i in range(num_reqs)], idx_mapping_np=np.arange(num_reqs)
     )
     runner.execute_model_state = SimpleNamespace(finished_req_ids={"finished"}, ec_connector_output=None)
-    runner.kv_connector = SimpleNamespace(post_forward=MagicMock(return_value=None))
+    runner.kv_connector = SimpleNamespace(
+        post_forward=MagicMock(return_value=None), add_kv_checksums=MagicMock(side_effect=lambda value: value)
+    )
     runner.check_ep_fault = False
     runner.aux_output_connector = None
     runner.req_states = MagicMock(
@@ -98,7 +100,9 @@ def test_control_only_step_keeps_lifecycle_and_skips_input_construction(aux_enab
     for name in ("_handle_async_chunk_updates", "add_requests", "update_requests", "_sync_native_data_plane_payloads"):
         setattr(runner, name, MagicMock(side_effect=AssertionError("control step built model inputs")))
     output = object()
-    runner.kv_connector = SimpleNamespace(no_forward=lambda _s: output)
+    runner.kv_connector = SimpleNamespace(
+        no_forward=lambda _s: output, add_kv_checksums=MagicMock(side_effect=lambda value: value)
+    )
     runner._merge_ec_connector_no_forward = lambda _s, value: value
     runner._attach_native_data_plane_signals = lambda value: value
     metadata = object()
@@ -110,6 +114,7 @@ def test_control_only_step_keeps_lifecycle_and_skips_input_construction(aux_enab
         aux_output_connector_metadata=metadata,
     )
     assert runner.execute_model(scheduler_output) is output
+    runner.kv_connector.add_kv_checksums.assert_called_once_with(output)
     assert order == [
         "_prepare_native_data_plane",
         "finish_requests",
@@ -469,6 +474,7 @@ def test_sample_tokens_cpu_sync_owns_outputs_and_runs_connector_last():
     # Reserve precedes finalize; connector runs after token state is applied.
     runner._reserve_native_data_plane_outputs.assert_called_once_with(result)
     runner.kv_connector.post_forward.assert_called_once_with({"finished"})
+    runner.kv_connector.add_kv_checksums.assert_called_once_with(result)
     waveform.fill_(-1)
     assert torch.equal(result.multimodal_outputs[0]["codes.audio"], torch.arange(4, dtype=torch.float32))
 
@@ -498,6 +504,7 @@ def test_sample_tokens_uses_async_output_for_cuda_and_snapshots_req_ids(monkeypa
     assert isinstance(result, _FakeAsyncOutput)
     assert captured["finalize_output"] is runner._finalize_native_data_plane_output
     assert captured["model_runner_output"].sampled_token_ids == [[]]
+    runner.kv_connector.add_kv_checksums.assert_called_once_with(result)
     runner._release_generation_slots.assert_called_once()
     output_req_ids = captured["model_runner_output"].req_ids
     input_batch.req_ids[0] = "reused"  # snapshot must insulate the published output
@@ -636,7 +643,9 @@ def test_prewarm_runs_after_finish_and_only_on_consecutive_idle_steps(cached):
         setattr(runner, name, MagicMock())
     runner.aux_output_connector = None
     output = object()
-    runner.kv_connector = SimpleNamespace(no_forward=lambda s: output)
+    runner.kv_connector = SimpleNamespace(
+        no_forward=lambda s: output, add_kv_checksums=MagicMock(side_effect=lambda value: value)
+    )
     runner._merge_ec_connector_no_forward = lambda s, value: value
     runner._attach_native_data_plane_signals = lambda value: value
     cached_reqs = CachedRequestData.make_empty()
@@ -659,6 +668,7 @@ def test_prewarm_runs_after_finish_and_only_on_consecutive_idle_steps(cached):
     scheduler.finished_req_ids = set()
     scheduler.pending_request_prewarms = []
     assert runner.execute_model(scheduler) is output
+    assert runner.kv_connector.add_kv_checksums.call_count == 2
     assert events[-2:] == [("finished", set()), ("prefetch", True)]
     # Stop immediately before input construction to exercise the busy/dummy
     # transition without allocating CUDA buffers in this CPU lifecycle test.
