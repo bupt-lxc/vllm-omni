@@ -509,13 +509,16 @@ class FlashInferAttentionImpl(AttentionImpl):
             # Additive masks (0 / -inf / -1e4 / finfo.min) cannot be faithfully
             # reduced to a boolean keep-mask here; SDPA handles them correctly.
             raise ValueError(f"non-boolean attn_mask (dtype={attn_mask.dtype}); FlashInfer custom_mask is boolean-only")
-        # Diffusion masks arrive as (qo,kv), (1,1,kv), (B,1,1,kv), (B,1,qo,kv)
-        # or (B,H,qo,kv). The mask is identical across heads, so collapse the
-        # head dim, but keep a real batch dim — indexing mask[0] would reuse
-        # sample 0's padding for every sample (wrong under CFG / mixed lengths).
+        # Diffusion masks arrive as (B,kv), (qo,kv), (1,1,kv), (B,1,1,kv),
+        # (B,1,qo,kv), or (B,H,qo,kv). The mask is identical across heads, so
+        # collapse the head dim, but keep a real batch dim — indexing mask[0]
+        # would reuse sample 0's padding for every sample (wrong under CFG /
+        # mixed lengths). A 2D (B,kv) mask is a per-sample key-padding mask.
         mask = attn_mask
         if mask.dim() == 4:
             mask = mask[:, 0]  # (B, qo|1, kv)
+        if mask.dim() == 2 and mask.shape == (batch_size, kv_len):
+            mask = mask.unsqueeze(1)  # (B, 1, kv)
         if mask.dim() == 3 and mask.shape[0] == 1:
             mask = mask[0]  # (qo|1, kv) — shared across the batch
         try:

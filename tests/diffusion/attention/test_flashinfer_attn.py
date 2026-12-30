@@ -3,6 +3,7 @@
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 from tests.helpers.mark import hardware_test
 from vllm_omni.diffusion.attention.backends import flashinfer_attn
@@ -181,6 +182,33 @@ def test_valid_kv_length_slices_key_value_prefix_instead_of_masking(monkeypatch)
     assert seen == {"key": (1, 5, 2, 16), "value": (1, 5, 2, 16), "mask": None}
 
 
+@pytest.mark.cpu
+def test_validated_mask_view_supports_2d_batch_key_mask():
+    batch_mask = torch.tensor(
+        [[True, True, False, True, False], [False, True, True, False, True]],
+        dtype=torch.bool,
+    )
+    view = FlashInferAttentionImpl._validated_mask_view(batch_mask, 2, 3, 5)
+    assert torch.equal(view, batch_mask[:, None, :].expand(2, 3, 5))
+
+    equal_shape_view = FlashInferAttentionImpl._validated_mask_view(batch_mask, 2, 2, 5)
+    assert torch.equal(equal_shape_view, batch_mask[:, None, :].expand(2, 2, 5))
+
+    single_view = FlashInferAttentionImpl._validated_mask_view(batch_mask[:1], 1, 3, 5)
+    assert torch.equal(single_view, batch_mask[:1].expand(3, 5))
+
+    shared = torch.arange(15).reshape(3, 5) % 2 == 0
+    shared_view = FlashInferAttentionImpl._validated_mask_view(shared, 2, 3, 5)
+    assert torch.equal(shared_view, shared)
+
+    four_d = batch_mask[:, None, None, :].expand(2, 1, 3, 5)
+    four_d_view = FlashInferAttentionImpl._validated_mask_view(four_d, 2, 3, 5)
+    assert torch.equal(four_d_view, batch_mask[:, None, :].expand(2, 3, 5))
+
+    with pytest.raises(ValueError, match="cannot broadcast"):
+        FlashInferAttentionImpl._validated_mask_view(torch.ones(4, 5, dtype=torch.bool), 2, 3, 5)
+
+
 @hardware_test(res={"cuda": "B200"}, num_cards=1)
 def test_cute_dsl_matches_sdpa_for_strided_value_and_kv_prefix():
     if not torch.cuda.is_available() or not flashinfer_attn.HAS_FLASHINFER:
@@ -220,3 +248,53 @@ def test_dense_tokens_copies_token_strided_view_exactly(tokens, heads, head_dim)
 
     assert dense.is_contiguous()
     assert torch.equal(dense, value)
+
+
+def _sdpa_reference(query, key, value, mask, scale):
+    return F.scaled_dot_product_attention(
+        query.transpose(1, 2),
+        key.transpose(1, 2),
+        value.transpose(1, 2),
+        attn_mask=mask,
+        scale=scale,
+    ).transpose(1, 2)
+
+
+@pytest.mark.nvidia_only
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@pytest.mark.parametrize(
+    "mask_layout",
+    ["batch_key", "shared_qk"],
+)
+def test_flashinfer_fa2_2d_batch_key_mask_matches_sdpa(mask_layout):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required for real FlashInfer execution")
+    if not flashinfer_attn.HAS_FLASHINFER:
+        pytest.skip("FlashInfer is not installed")
+
+    torch.manual_seed(0)
+    head_dim = 64
+    impl = FlashInferAttentionImpl(
+        num_heads=2,
+        head_size=head_dim,
+        softmax_scale=head_dim**-0.5,
+        backend_kwargs={"quant": {"flashinfer_backend": "fa2"}},
+    )
+    shapes = [(2, 3, 5), (2, 2, 5)] if mask_layout == "batch_key" else [(2, 3, 5)]
+    for batch_size, qo_len, kv_len in shapes:
+        query = torch.randn(batch_size, qo_len, 2, head_dim, device=impl.device, dtype=torch.bfloat16)
+        key = torch.randn(batch_size, kv_len, 2, head_dim, device=impl.device, dtype=torch.bfloat16)
+        value = torch.randn(batch_size, kv_len, 2, head_dim, device=impl.device, dtype=torch.bfloat16)
+        if mask_layout == "batch_key":
+            mask = torch.ones(batch_size, kv_len, device=impl.device, dtype=torch.bool)
+            mask[0, -1] = False
+            mask[1, 0] = False
+            sdpa_mask = mask[:, None, None, :]
+        else:
+            mask = torch.ones(qo_len, kv_len, device=impl.device, dtype=torch.bool)
+            mask[0, -1] = False
+            mask[1, 0] = False
+            sdpa_mask = mask[None, None, :, :]
+        actual = impl.forward_cuda(query, key, value, AttentionMetadata(attn_mask=mask))
+        expected = _sdpa_reference(query, key, value, sdpa_mask, head_dim**-0.5)
+        torch.testing.assert_close(actual.float(), expected.float(), atol=2e-2, rtol=2e-2)
