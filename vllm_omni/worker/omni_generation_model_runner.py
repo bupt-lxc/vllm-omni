@@ -11,7 +11,7 @@ tokens. It inherits intermediate buffers and lifecycle hooks from
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import replace
 from typing import Any
 
@@ -221,11 +221,13 @@ class OmniGenerationAsyncOutput(AsyncModelRunnerOutput):
         finalize_output: Any | None = None,
         check_ep_fault: bool = False,
         pending_aux_output: Any | None = None,
+        take_kv_transfer_results: Callable[[OmniModelRunnerOutput], None] | None = None,
     ) -> None:
         self.model_runner_output = model_runner_output
         self.num_reqs = num_reqs
         self.finalize_output = finalize_output
         self.pending_aux_output = pending_aux_output
+        self.take_kv_transfer_results = take_kv_transfer_results
         self.copy_event = torch.cuda.Event(blocking=True)
         self._has_fault: torch.Tensor | None = None
 
@@ -246,7 +248,12 @@ class OmniGenerationAsyncOutput(AsyncModelRunnerOutput):
             self.copy_event.record(copy_stream)
 
     def get_output(self) -> OmniModelRunnerOutput:
-        self.copy_event.synchronize()
+        try:
+            self.copy_event.synchronize()
+        finally:
+            if (take := self.take_kv_transfer_results) is not None:
+                self.take_kv_transfer_results = None
+                take(self.model_runner_output)
         if self.pending_aux_output is not None:
             self.model_runner_output.aux_output_connector_output = self.pending_aux_output.process_output()
         if self._has_fault is not None and self._has_fault.item():
@@ -668,6 +675,8 @@ class OmniGenerationModelRunner(OmniGPUModelRunner):
             prompt_len = int(self.req_states.prompt_len.np[req_idx])
             self.req_states.num_computed_tokens.stage_write_elem(req_idx, prompt_len)
         self.req_states.num_computed_tokens.apply_write()
+        taker_fn = getattr(self.kv_connector, "transfer_results_taker", None)
+        take_kv_transfer_results = taker_fn() if callable(taker_fn) else None
         kv_connector_output = self.kv_connector.post_forward(execute_model_state.finished_req_ids)
 
         sampled_token_ids: list[list[int]] = [[] for _ in range(len(req_ids))]
@@ -688,7 +697,10 @@ class OmniGenerationModelRunner(OmniGPUModelRunner):
 
         raw_multimodal_outputs = model_output.multimodal_outputs
         can_copy_async = getattr(getattr(self, "device", None), "type", "cpu") == "cuda" and (
-            self.check_ep_fault or pending_aux_output is not None or _contains_cuda_tensor(raw_multimodal_outputs)
+            self.check_ep_fault
+            or pending_aux_output is not None
+            or _contains_cuda_tensor(raw_multimodal_outputs)
+            or take_kv_transfer_results is not None
         )
         if can_copy_async:
             async_output = OmniGenerationAsyncOutput(
@@ -700,6 +712,7 @@ class OmniGenerationModelRunner(OmniGPUModelRunner):
                 finalize_output=self._finalize_native_data_plane_output,
                 check_ep_fault=self.check_ep_fault,
                 pending_aux_output=pending_aux_output,
+                take_kv_transfer_results=take_kv_transfer_results,
             )
             self._reserve_native_data_plane_outputs(output)
             if not self._retains_state_across_chunks:
@@ -708,6 +721,17 @@ class OmniGenerationModelRunner(OmniGPUModelRunner):
 
         # Non-CUDA execution keeps the synchronous materialization path. Final
         # generation stages publish audio only through multimodal_outputs.
+        if take_kv_transfer_results is not None:
+            device_type = getattr(getattr(self, "device", None), "type", "cpu")
+            try:
+                if device_type != "cpu":
+                    main_stream = getattr(self, "main_stream", None)
+                    if main_stream is not None:
+                        main_stream.synchronize()
+                    else:
+                        torch.accelerator.synchronize()
+            finally:
+                take_kv_transfer_results(output)
         self._reserve_native_data_plane_outputs(output)
         multimodal_outputs = self._build_pooler_output(model_output, num_reqs)
         output.multimodal_outputs = [
