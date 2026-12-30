@@ -25,7 +25,12 @@ from vllm_omni.engine.async_omni_engine import AsyncOmniEngine, StageRuntimeInfo
 from vllm_omni.engine.serialization import deserialize_additional_information, serialize_additional_information
 from vllm_omni.entrypoints.openai.tts_adapters.qwen3_tts import _ref_audio_wire_waveform
 from vllm_omni.model_executor.models.qwen3_tts.pipeline import QWEN3_TTS_FUSED_PIPELINE, QWEN3_TTS_PIPELINE
-from vllm_omni.model_executor.models.qwen3_tts.prompt_checks import _overlay, check_tts_update, check_voice_clone_prompt
+from vllm_omni.model_executor.models.qwen3_tts.prompt_checks import (
+    _as_received,
+    _overlay,
+    check_tts_update,
+    check_voice_clone_prompt,
+)
 from vllm_omni.model_executor.models.qwen3_tts.prompt_embeds_builder import (
     PRECOMPUTED_REF_CODE_KEY,
     PRECOMPUTED_REF_IDS_KEY,
@@ -153,6 +158,11 @@ CACHED = {REF_AUDIO_CACHE_KEY: ["ref-artifacts"]}
             NOT_INTACT,
             id="buffer-array-ref-audio",
         ),
+        pytest.param(
+            _buffered(_base(ref_audio=AUDIO, ref_text=TEXT), ref_audio=[(24000, torch.zeros(1024))]),
+            NOT_INTACT,
+            id="buffer-reverse-tensor-ref-audio",
+        ),
         # The buffer travels as a plain dict: even a top-level tensor arrives as a raw buffer list.
         pytest.param(
             _buffered(_base(ref_audio=AUDIO, ref_text=TEXT), codes={PRECOMPUTED_REF_CODE_KEY: CODE}),
@@ -208,9 +218,24 @@ CACHED = {REF_AUDIO_CACHE_KEY: ["ref-artifacts"]}
             id="short-array-ref-audio",
         ),
         pytest.param(
+            _base(ref_audio=[(24000, np.zeros(1024, dtype=np.float32))], ref_text=TEXT),
+            NOT_INTACT,
+            id="reverse-array-ref-audio",
+        ),
+        pytest.param(
+            _base(ref_audio=[[24000, torch.zeros(1023)]], ref_text=TEXT),
+            NOT_INTACT,
+            id="reverse-short-tensor-ref-audio",
+        ),
+        pytest.param(
             _base(codes={PRECOMPUTED_REF_CODE_KEY: CODE.numpy()}, voice_clone_prompt=VCP_SPK, ref_text=TEXT),
             NOT_INTACT,
             id="array-precomputed-ref-code",
+        ),
+        pytest.param(
+            _base(ref_audio=AUDIO, ref_ids=[24000, [IDS]]),
+            NOT_INTACT,
+            id="leading-number-list-tensor-ref-ids",
         ),
         pytest.param(_base(ref_audio=AUDIO, speaker=["clone"]), NO_TEXT, id="issue-3708-shape"),
         pytest.param(
@@ -847,6 +872,7 @@ def test_plain_update_drops_profile_keys_sent_only_in_an_earlier_buffer(mode):
 
 _INLINE_REF_AUDIO = {
     "list": [WAV, 24000],
+    "reverse-list": [24000, WAV],
     "tuple": (WAV, 24000),
     "nested-list": [[WAV], 24000],
     "dict-array": {"array": WAV, "sampling_rate": 24000},
@@ -901,6 +927,15 @@ _TUPLE_BASE: dict[str, dict[str, Any]] = {
     "embedding": {"voice_clone_prompt": ({"ref_spk_embedding": tuple(SPK)},), "x_vector_only_mode": (True,)},
     "waveform": {"ref_audio": ((tuple(WAV), 24000),), "x_vector_only_mode": (True,)},
 }
+
+
+def test_as_received_converts_nested_tuple_after_leading_number_without_mutation():
+    value = [24000, (0.0, 1.0)]
+    received = _as_received(value)
+    assert received == [24000, [0.0, 1.0]]
+    assert value == [24000, (0.0, 1.0)]
+    assert received is not value
+    assert _as_received((24000, (0.0, 1.0))) == [24000, [0.0, 1.0]]
 
 
 @pytest.mark.parametrize("replace", [False, True], ids=["first-submission", "replacement"])
