@@ -11,7 +11,7 @@ PORT_FROM: stable-audio-3
 vLLM-Omni adaptations applied to DiffusionTransformer (at the bottom):
   - Accept od_config: OmniDiffusionConfig | None = None
   - Add load_weights() entry for AutoWeightsLoader
-  - Add _repeated_blocks / _layerwise_offload_blocks_attr class attrs
+  - Add _repeated_blocks / _layerwise_offload_blocks_attrs class attrs
   - Export StableAudio3DiTModel = DiffusionTransformer alias
 
 Stage 1 keeps upstream's Attention verbatim (uses F.scaled_dot_product_attention).
@@ -2177,7 +2177,7 @@ class DiffusionTransformer(nn.Module):
 
 # Add class attributes + alias on DiffusionTransformer after it's defined.
 DiffusionTransformer._repeated_blocks: ClassVar[list[str]] = ["TransformerBlock"]
-DiffusionTransformer._layerwise_offload_blocks_attr: ClassVar[str] = "transformer.layers"
+DiffusionTransformer._layerwise_offload_blocks_attrs: ClassVar[list[str]] = ["transformer.layers"]
 
 
 def _sa3_is_transformer_block(name: str, module: nn.Module) -> bool:

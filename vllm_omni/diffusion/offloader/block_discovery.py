@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Block discovery for layerwise offload.
 
 Shared between LayerWiseOffloadBackend and DistributedLayerwiseOffloadBackend.
 """
 
 from __future__ import annotations
+
+from operator import attrgetter
 
 from torch import nn
 from vllm.logger import init_logger
@@ -48,8 +50,7 @@ def get_blocks_from_dit(
     the wrapper as the streamed block so their existing hook lifecycle is
     unchanged.
     """
-    explicit_attrs = block_attrs is not None
-    blocks_attr_names = list(block_attrs) if explicit_attrs else get_blocks_attr_names(model)
+    blocks_attr_names = list(block_attrs) if block_attrs is not None else get_blocks_attr_names(model)
     if not blocks_attr_names:
         logger.warning(
             f"No _layerwise_offload_blocks_attrs defined for {model.__class__.__name__}, "
@@ -59,9 +60,12 @@ def get_blocks_from_dit(
 
     blocks: list[nn.Module] = []
     for name in blocks_attr_names:
-        attr = getattr(model, name, None)
+        try:
+            attr = attrgetter(name)(model)
+        except AttributeError:
+            attr = None
         if attr is None:
-            source = "OffloadPlan.block_attrs" if explicit_attrs else "_layerwise_offload_blocks_attrs"
+            source = "OffloadPlan.block_attrs" if block_attrs is not None else "_layerwise_offload_blocks_attrs"
             raise AttributeError(
                 f"Attribute '{name}' declared in {source} does not exist on model {model.__class__.__name__}"
             )

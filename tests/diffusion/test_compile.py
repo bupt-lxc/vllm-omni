@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import pytest
 import torch.nn as nn
@@ -55,6 +55,40 @@ def test_regionally_compile_matches_wrapped_blocks_by_declared_container_attr(mo
     assert all(not block.compile_called for block in model.transformer_blocks)
     assert not model.other_blocks[0].compile_called
     assert model.transformer_blocks[0].forward("ok") == "compiled:ok"
+
+
+def test_regionally_compile_matches_dotted_declared_container_only(monkeypatch):
+    class DottedPathModel(nn.Module):
+        _repeated_blocks = ["OriginalBlock"]
+        _layerwise_offload_blocks_attrs = ["transformer.layers"]
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.transformer = nn.Module()
+            self.transformer.layers = nn.ModuleList([_WrappedBlock(), _WrappedBlock()])
+            self.transformer.layers[0].nested = nn.ModuleList([_WrappedBlock()])
+            self.other = nn.Module()
+            self.other.layers = nn.ModuleList([_WrappedBlock()])
+
+    model = DottedPathModel()
+    compile_calls = []
+
+    def _compile(fn, *args, **kwargs):
+        compile_calls.append((fn, args, kwargs))
+
+        def _compiled(*fn_args, **fn_kwargs):
+            return f"compiled:{fn(*fn_args, **fn_kwargs)}"
+
+        return _compiled
+
+    monkeypatch.setattr(compile_module.torch, "compile", _compile)
+
+    regionally_compile(model)
+
+    assert len(compile_calls) == 2
+    assert all(block.forward("ok") == "compiled:ok" for block in model.transformer.layers)
+    assert model.transformer.layers[0].nested[0].forward("ok") == "ok"
+    assert model.other.layers[0].forward("ok") == "ok"
 
 
 def test_regionally_compile_does_not_partially_mutate_on_setup_failure(monkeypatch):

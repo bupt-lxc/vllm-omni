@@ -25,7 +25,10 @@ def _matches_repeated_block(
             return True
 
     parts = name.split(".")
-    return len(parts) >= 2 and parts[-2] in repeated_block_attrs and parts[-1].isdigit()
+    if len(parts) < 2 or not parts[-1].isdigit():
+        return False
+    parent = ".".join(parts[:-1])
+    return any(attr and (parent == attr or parent.endswith(f".{attr}")) for attr in repeated_block_attrs)
 
 
 _ABSENT = object()
