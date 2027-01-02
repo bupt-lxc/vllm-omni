@@ -872,8 +872,8 @@ class Qwen3TTSPromptEmbedsBuilder:
                                 return
                     except Exception:
                         pass
-                wav_obj = obj.get("array") or obj.get("wav") or obj.get("audio")
-                sr_obj = obj.get("sampling_rate") or obj.get("sr") or obj.get("sample_rate")
+                wav_obj = next((obj[k] for k in ("array", "wav", "audio") if obj.get(k) is not None), None)
+                sr_obj = next((obj[k] for k in ("sampling_rate", "sr", "sample_rate") if obj.get(k) is not None), None)
                 if wav_obj is not None:
                     _scan(wav_obj, depth + 1)
                 if sr_obj is not None:
