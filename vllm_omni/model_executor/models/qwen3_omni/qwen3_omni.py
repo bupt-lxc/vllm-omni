@@ -19,7 +19,8 @@ from transformers.models.qwen3_omni_moe.configuration_qwen3_omni_moe import (
     Qwen3OmniMoeTalkerConfig,
     Qwen3OmniMoeThinkerConfig,
 )
-from vllm.config import ModelConfig, VllmConfig
+from vllm.config import ModelConfig, SpeechToTextConfig, VllmConfig
+from vllm.config.speech_to_text import SpeechToTextParams
 from vllm.inputs import PromptType, TokensPrompt
 from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces import (
@@ -29,6 +30,7 @@ from vllm.model_executor.models.interfaces import (
     SupportsPP,
     SupportsQuant,
     SupportsRealtime,
+    SupportsTranscription,
     supports_encoder_cudagraph,
 )
 from vllm.model_executor.models.qwen3_asr_realtime import Qwen3ASRRealtimeBuffer
@@ -66,6 +68,7 @@ from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni_moe_thinker import (
     Qwen3OmniMoeThinkerForConditionalGeneration,
     Qwen3OmniMoeThinkerMultiModalProcessor,
     Qwen3OmniMoeThinkerProcessingInfo,
+    sanitize_transcription_user_text,
 )
 from vllm_omni.model_executor.models.qwen3_omni.speculative_payload import (
     apply_speculative_payload,
@@ -188,6 +191,7 @@ class Qwen3OmniMoeForConditionalGeneration(
     CustomProcessMixin,
     SupportsMRoPE,
     SupportsRealtime,
+    SupportsTranscription,
     SupportsQuant,
 ):
     """
@@ -227,6 +231,15 @@ class Qwen3OmniMoeForConditionalGeneration(
         apply_outer_quant_config_mapping(self)
 
     realtime_max_tokens = 64
+    supported_languages = Qwen3OmniMoeThinkerForConditionalGeneration.supported_languages
+
+    @classmethod
+    def get_speech_to_text_config(cls, model_config: ModelConfig, task_type: str) -> SpeechToTextConfig:
+        return Qwen3OmniMoeThinkerForConditionalGeneration.get_speech_to_text_config(model_config, task_type)
+
+    @classmethod
+    def get_generation_prompt(cls, stt_params: SpeechToTextParams) -> PromptType:
+        return Qwen3OmniMoeThinkerForConditionalGeneration.get_generation_prompt(stt_params)
 
     # Set by the MRv2 model state once eager Talker-MTP frames are enabled.
     eager_frames_active = False
@@ -625,11 +638,40 @@ class Qwen3OmniMoeForConditionalGeneration(
         audio_stream: AsyncGenerator[np.ndarray, None],
         input_stream: asyncio.Queue[list[int]],
         model_config: ModelConfig,
+        language: str | None = None,
+        request_prompt: str = "",
     ) -> AsyncGenerator[PromptType, None]:
-        processor = cached_processor_from_config(model_config)
-        feature_extractor = processor.feature_extractor
-        sampling_rate = feature_extractor.sampling_rate
-        tokenizer = cached_tokenizer_from_config(model_config)
+        clean_prompt = sanitize_transcription_user_text(request_prompt)
+        use_stt_prompt = language is not None or bool(clean_prompt)
+        if use_stt_prompt:
+            stt_config = cls.get_speech_to_text_config(model_config, "transcribe")
+            sampling_rate = int(stt_config.sample_rate)
+        else:
+            processor = cached_processor_from_config(model_config)
+            feature_extractor = processor.feature_extractor
+            sampling_rate = feature_extractor.sampling_rate
+            tokenizer = cached_tokenizer_from_config(model_config)
+
+            audio_placeholder = Qwen3OmniMoeThinkerForConditionalGeneration.get_placeholder_str("audio", 0)
+            prompt_template = f"<|im_start|>user\n{audio_placeholder}<|im_end|>\n<|im_start|>assistant\n"
+            prompt_token_ids = tokenizer.encode(prompt_template)
+
+        def build_prompt(audio: np.ndarray) -> PromptType:
+            if use_stt_prompt:
+                return cls.get_generation_prompt(
+                    SpeechToTextParams(
+                        audio=audio,
+                        stt_config=stt_config,
+                        model_config=model_config,
+                        language=language,
+                        request_prompt=clean_prompt,
+                    )
+                )
+            else:
+                return TokensPrompt(
+                    prompt_token_ids=prompt_token_ids,
+                    multi_modal_data={"audio": audio},
+                )
 
         # Use a small segment size for low-latency streaming.
         segment_duration_s = 5.0
@@ -637,11 +679,6 @@ class Qwen3OmniMoeForConditionalGeneration(
             sampling_rate=sampling_rate,
             segment_duration_s=segment_duration_s,
         )
-
-        audio_placeholder = Qwen3OmniMoeThinkerForConditionalGeneration.get_placeholder_str("audio", 0)
-        prompt_template = f"<|im_start|>user\n{audio_placeholder}<|im_end|>\n<|im_start|>assistant\n"
-
-        prompt_token_ids = tokenizer.encode(prompt_template)
 
         # In non-async-chunk (full-payload) mode the engine treats each
         # streaming TokensPrompt as a fresh decode, so mid-stream segment
@@ -655,17 +692,11 @@ class Qwen3OmniMoeForConditionalGeneration(
 
             if async_chunk:
                 while (segment := buffer.read_audio()) is not None:
-                    yield TokensPrompt(
-                        prompt_token_ids=prompt_token_ids,
-                        multi_modal_data={"audio": segment},
-                    )
+                    yield build_prompt(segment)
 
         remaining = buffer.flush()
         if remaining is not None and len(remaining) > 0:
-            yield TokensPrompt(
-                prompt_token_ids=prompt_token_ids,
-                multi_modal_data={"audio": remaining},
-            )
+            yield build_prompt(remaining)
 
     # ==================== Device utilities ====================
 
