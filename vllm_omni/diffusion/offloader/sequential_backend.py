@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import logging
 from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager
+from itertools import chain
 
 import torch
 from torch import nn
@@ -105,6 +107,13 @@ class SequentialOffloadHook(ModelHook):
         refer to
         https://github.com/vipshop/cache-dit/blob/v1.2.3/src/cache_dit/caching/cache_blocks/__init__.py#L83
         """
+        if (
+            target_device.type != "cpu"
+            and target_device.index is None
+            and target_device.type == current_omni_platform.device_type
+            and current_omni_platform.is_available()
+        ):
+            target_device = torch.device(target_device.type, current_omni_platform.current_device())
         pin = pin_memory and target_device.type == "cpu" and is_pin_memory_available()
         if pin and current_omni_platform.is_rocm():
             moved = _move_module_to_packed_pinned_cpu(module, non_blocking=non_blocking)
@@ -112,13 +121,14 @@ class SequentialOffloadHook(ModelHook):
                 return moved
 
         moved = False
-        for tensor in (*module.parameters(), *module.buffers()):
+        for tensor in chain(module.parameters(), module.buffers()):
             # Modules built on host start pageable; pin them on the first offload
             # so later loads do not stage the whole module through pageable memory.
-            unpinned = pin and not isinstance(tensor.data, DTensor) and not tensor.data.is_pinned()
-            if tensor.data.device != target_device or unpinned:
+            if tensor.device != target_device or (
+                pin and tensor.numel() > 0 and not isinstance(tensor, DTensor) and not tensor.is_pinned()
+            ):
                 data = tensor.data.to(target_device, non_blocking=non_blocking)
-                if pin and not isinstance(data, DTensor) and not data.is_pinned():
+                if pin and data.numel() > 0 and not isinstance(data, DTensor) and not data.is_pinned():
                     data = data.pin_memory()
                 tensor.data = data
                 moved = True
@@ -135,11 +145,10 @@ class SequentialOffloadHook(ModelHook):
         hook = _find_sequential_offload_hook(module)
         return hook._stager if hook is not None else None
 
-    def _to_cpu(self, module: nn.Module) -> None:
+    def _to_cpu(self, module: nn.Module) -> bool:
         stager = self._module_stager(module)
         if stager is not None:
-            stager.offload()
-            return
+            return bool(stager.offload())
         # XPU's allocator doesn't respect stream dependencies in empty_cache,
         # so non-blocking copies can race with cache eviction. Use blocking
         # copies on XPU to avoid NULL pointer errors during DMA.
@@ -152,30 +161,36 @@ class SequentialOffloadHook(ModelHook):
         )
         if moved:
             current_omni_platform.empty_cache()
+        return moved
 
-    def _to_gpu(self, module: nn.Module) -> None:
+    def _to_gpu(self, module: nn.Module) -> bool:
         stager = self._module_stager(module)
         if stager is not None:
-            stager.load()
-            return
-        self._move_params(module, self.device, non_blocking=False)
+            return bool(stager.load())
+        return self._move_params(module, self.device, non_blocking=False)
 
     def pre_forward(self, module: nn.Module, *args, **kwargs) -> tuple[tuple, dict]:
         # Offload target modules to CPU
+        swapped = False
         for target in self.offload_targets:
-            self._to_cpu(target)
+            if self._to_cpu(target):
+                swapped = True
 
         # Load current module to GPU
-        self._to_gpu(module)
+        if self._to_gpu(module):
+            swapped = True
+        if not swapped:
+            return args, kwargs
         current_omni_platform.synchronize()
 
-        logger.debug(
-            "Swapped: %s -> CPU, %s -> %s, free memory: %.4f GB",
-            [t.__class__.__name__ for t in self.offload_targets],
-            module.__class__.__name__,
-            f"{self.device.type}:{self.device.index}",
-            current_omni_platform.get_free_memory() / 1024 / 1024 / 1024,
-        )
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "Swapped: %s -> CPU, %s -> %s, free memory: %.4f GB",
+                [t.__class__.__name__ for t in self.offload_targets],
+                module.__class__.__name__,
+                f"{self.device.type}:{self.device.index}",
+                current_omni_platform.get_free_memory() / 1024 / 1024 / 1024,
+            )
 
         return args, kwargs
 

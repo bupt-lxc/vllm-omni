@@ -180,15 +180,15 @@ def test_staging_transitions_are_idempotent_and_reuse_one_event(patched_runtime,
     )
     ready_event = stager._ready_event
 
-    stager.load()
+    assert stager.load() is True
     first_storage = module.weight.untyped_storage().data_ptr()
-    stager.load()
+    assert stager.load() is False
     assert module.weight.untyped_storage().data_ptr() == first_storage
     assert stager._ready_event is ready_event
     assert ready_event.record_count == 1
 
-    stager.offload()
-    stager.offload()
+    assert stager.offload() is True
+    assert stager.offload() is False
     assert not stager.loaded
     retention.release_if_needed.assert_called_once_with(force=False)
 
@@ -241,7 +241,7 @@ def test_out_of_memory_releases_cache_and_retries_once(monkeypatch, patched_runt
         load_once()
 
     monkeypatch.setattr(stager, "_load_once", fail_once)
-    stager.load()
+    assert stager.load() is True
 
     assert stager.loaded
     assert attempts == 2
@@ -427,9 +427,9 @@ def test_offload_sync_failure_keeps_device_ownership_until_rebound(patched_runti
     assert any(storage.data_ptr() == resident for storage in stager._device_storages)
     empty_cache.assert_not_called()
     if retry_load:
-        stager.load()
+        assert stager.load() is True
         assert synchronize.call_count == 2
         assert stager.loaded
-    stager.offload()
+    assert stager.offload() is True
     assert not stager.loaded and not stager._device_storages
     assert encoder.weight.data_ptr() == master
