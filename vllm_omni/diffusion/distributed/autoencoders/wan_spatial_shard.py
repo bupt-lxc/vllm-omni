@@ -844,15 +844,14 @@ def _replace_child(
     split_dim: str,
 ) -> None:
     if is_role(child, "causal_conv3d"):
-        setattr(
-            parent,
-            name,
-            WanDistCausalConv3d(
-                child,
-                group,
-                split_dim=split_dim,
-            ),
+        replacement: nn.Module = WanDistCausalConv3d(
+            child,
+            group,
+            split_dim=split_dim,
+            reuse_parameters=True,
         )
+        replacement.train(child.training)
+        setattr(parent, name, replacement)
         return
     if isinstance(child, nn.ZeroPad2d):
         padding = cast(tuple[int, int, int, int], tuple(int(p) for p in child.padding))
@@ -864,16 +863,14 @@ def _replace_child(
                 module_padding = (padding[0], padding[1], padding[2], 0)
             else:
                 module_padding = (padding[0], 0, padding[2], padding[3])
-        setattr(
-            parent,
-            name,
-            WanDistZeroPad2d(
-                module_padding,
-                group,
-                split_dim=split_dim,
-                split_padding=(padding[2], padding[3]) if split_dim == "height" else (padding[0], padding[1]),
-            ),
+        replacement = WanDistZeroPad2d(
+            module_padding,
+            group,
+            split_dim=split_dim,
+            split_padding=(padding[2], padding[3]) if split_dim == "height" else (padding[0], padding[1]),
         )
+        replacement.train(child.training)
+        setattr(parent, name, replacement)
         return
     if isinstance(child, nn.Conv2d):
         split_padding = None
@@ -887,16 +884,15 @@ def _replace_child(
             elif isinstance(prev, nn.ZeroPad2d):
                 pad = prev.padding
                 split_padding = (int(pad[2]), int(pad[3])) if split_dim == "height" else (int(pad[0]), int(pad[1]))
-        setattr(
-            parent,
-            name,
-            WanDistConv2d(
-                child,
-                group,
-                split_dim=split_dim,
-                split_padding=split_padding,
-            ),
+        replacement = WanDistConv2d(
+            child,
+            group,
+            split_dim=split_dim,
+            split_padding=split_padding,
+            reuse_parameters=True,
         )
+        replacement.train(child.training)
+        setattr(parent, name, replacement)
 
 
 def _patch_decoder_modules(

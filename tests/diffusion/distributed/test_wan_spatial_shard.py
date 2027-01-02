@@ -610,6 +610,28 @@ def test_install_refuses_to_change_process_group(monkeypatch):
 
 @pytest.mark.core_model
 @pytest.mark.cpu
+def test_install_reuses_decoder_convolution_parameters(monkeypatch):
+    vae = DistributedAutoencoderKLWan(base_dim=8, z_dim=4, dim_mult=[1, 2], num_res_blocks=1, attn_scales=[])
+    vae.eval().requires_grad_(False)
+    before_params = dict(vae.decoder.named_parameters())
+    rng_state = torch.get_rng_state()
+
+    monkeypatch.setattr(wan_spatial_shard, "_rank_world", lambda group: (0, 2))
+    wan_spatial_shard.install_wan_spatial_shard_decode(vae, object())
+
+    assert any(isinstance(module, wan_spatial_shard.WanDistCausalConv3d) for module in vae.decoder.modules())
+    assert any(isinstance(module, wan_spatial_shard.WanDistConv2d) for module in vae.decoder.modules())
+    assert torch.equal(torch.get_rng_state(), rng_state)
+    after_params = dict(vae.decoder.named_parameters())
+    assert after_params.keys() == before_params.keys()
+    for name, param in after_params.items():
+        assert param is before_params[name]
+    assert not any(param.requires_grad for param in vae.decoder.parameters())
+    assert not any(module.training for module in vae.decoder.modules())
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
 def test_spatial_shard_height_gate_falls_back_for_partial_group(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(
         "vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan.dist.get_world_size",
