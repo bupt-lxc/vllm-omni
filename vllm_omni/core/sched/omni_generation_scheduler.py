@@ -385,6 +385,8 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
 
         # KVTransfer: package metadata
         if self.connector is not None:
+            if getattr(self, "kv_checksum", None) is not None:
+                self.kv_checksum.on_scheduled(scheduler_output, self.requests)
             meta = self._build_kv_connector_meta(self.connector, scheduler_output)
             scheduler_output.kv_connector_metadata = meta
         if self.aux_output_connector is not None:
@@ -397,6 +399,7 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
             scheduler_output.ec_connector_metadata = ec_meta
         # Connector-only block state must not be dispatched to workers.
         scheduler_output.kv_connector_block_state = None
+        scheduler_output.kv_checksums_to_send = None
 
         return scheduler_output
 

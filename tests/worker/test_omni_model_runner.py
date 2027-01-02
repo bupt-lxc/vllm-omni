@@ -40,6 +40,7 @@ from vllm_omni.worker import staged_writes
 from vllm_omni.worker.model_states import init_omni_model_state
 from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 from vllm_omni.worker.omni_data_plane import OmniRunnerDataPlane
+from vllm_omni.worker.omni_generation_model_runner import OmniGenerationModelRunner
 from vllm_omni.worker.omni_model_runner import OmniGPUModelRunner, _runner_assisted_batch_descriptor
 from vllm_omni.worker.runner_assisted_metadata import RunnerAssistedFullAttentionMetadataRequest
 
@@ -546,13 +547,47 @@ def test_duplex_kv_reanchor_runs_after_block_table_writes():
     # Encoder payload updates are disabled in this fixture.
     runner.encoder_cache = None
     output = object()
-    runner.kv_connector = SimpleNamespace(no_forward=lambda _s: output)
+    add_kv_checksums = MagicMock(side_effect=lambda value: value)
+    runner.kv_connector = SimpleNamespace(no_forward=lambda _s: output, add_kv_checksums=add_kv_checksums)
     runner._merge_ec_connector_no_forward = lambda _s, value: value
     runner._attach_native_data_plane_signals = lambda value: value
     scheduler_output = SchedulerOutput.make_empty()
 
     assert runner.execute_model(scheduler_output) is output
     assert order == ["block_tables", ("reanchor", runner, scheduler_output)]
+    add_kv_checksums.assert_called_once_with(output)
+
+
+@pytest.mark.parametrize("runner_kind", ["gpu", "generation"])
+def test_execute_model_empty_batch_wraps_native_signals_with_kv_checksums(runner_kind):
+    runner_cls = OmniGPUModelRunner if runner_kind == "gpu" else OmniGenerationModelRunner
+    runner = object.__new__(runner_cls)
+    runner._staged_writes = staged_writes.StagedWrites()
+    runner._prev_step_idle = False
+    runner.model = SimpleNamespace()
+    runner.gather_batch_req_state = lambda *_args: (None, 0)
+    runner._dispatch_batch_descriptor = lambda **_kwargs: (SimpleNamespace(num_tokens=0), None)
+    if runner_kind == "gpu":
+        runner.lora_config = None
+        runner.is_encoder_decoder = False
+        runner.model_state = SimpleNamespace(can_replay_decode=None)
+    output = object()
+    attached = object()
+    merged = object()
+    add_kv_checksums = MagicMock(return_value=object())
+    runner.kv_connector = SimpleNamespace(no_forward=lambda _s: output, add_kv_checksums=add_kv_checksums)
+    runner._merge_ec_connector_no_forward = MagicMock(return_value=merged)
+    runner._attach_native_data_plane_signals = MagicMock(return_value=attached)
+    scheduler_output = SchedulerOutput.make_empty()
+    scheduler_output.total_num_scheduled_tokens = 1
+    scheduler_output.num_scheduled_tokens = {"req": 1}
+
+    result = runner.execute_model(scheduler_output, dummy_run=True)
+
+    runner._merge_ec_connector_no_forward.assert_called_once_with(scheduler_output, output)
+    runner._attach_native_data_plane_signals.assert_called_once_with(merged)
+    add_kv_checksums.assert_called_once_with(attached)
+    assert result is add_kv_checksums.return_value
 
 
 @pytest.mark.parametrize("output_form", ["tuple", "omni"])
