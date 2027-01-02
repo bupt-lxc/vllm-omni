@@ -305,6 +305,115 @@ def test_pack_and_unpack():
     assert torch.equal(coord_tensor_map[(0, 0)], torch.tensor([[1, 2], [3, 4]]))
 
 
+@pytest.mark.parametrize("control_dtype", [torch.int32, torch.int64])
+def test_pack_unpack_multi_rank_ragged_tiles_and_empty_padding(monkeypatch, control_dtype):
+    executor = DistributedVaeExecutor()
+    executor.world_size, executor._control_dtype = 3, control_dtype
+    grid_spec, global_shape = GridSpec(split_dims=(1, 2), grid_shape=(2, 2)), [2, 2, 3, 4]
+
+    def make_tile(size, shape):
+        return torch.arange(size, dtype=torch.float32).reshape(shape)
+
+    local_results = [
+        [(0, make_tile(12, (2, 2, 3))), (3, make_tile(8, (2, 1, 4)))],
+        [(1, make_tile(12, (2, 3, 2)))],
+        [],
+    ]
+    tensor_calls, real_tensor, real_setitem = [], torch.tensor, torch.Tensor.__setitem__
+
+    def spy_tensor(*args, **kwargs):
+        tensor_calls.append(args)
+        return real_tensor(*args, **kwargs)
+
+    def spy_setitem(self, index, value):
+        if self.dtype == control_dtype:
+            pytest.fail("metadata tensor received a scalar write")
+        return real_setitem(self, index, value)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(torch, "tensor", spy_tensor)
+        mp.setattr(torch.Tensor, "__setitem__", spy_setitem)
+        packed = [
+            executor._pack_local_tiles(results, global_shape, grid_spec, device="cpu", dtype=torch.float32)
+            for results in local_results
+        ]
+        assert len(tensor_calls) == 3
+        tensor_calls.clear()
+        empty_packed = [
+            executor._pack_local_tiles([], [0, 2, 3, 4], grid_spec, device="cpu", dtype=torch.float32)
+            for _ in range(executor.world_size)
+        ]
+        assert len(tensor_calls) == 0
+
+    assert [meta.tolist() for _, meta in packed] == [
+        [[0, 2, 3], [3, 1, 4]],
+        [[1, 3, 2], [-1, -1, -1]],
+        [[-1, -1, -1], [-1, -1, -1]],
+    ]
+
+    with monkeypatch.context() as mp:
+        for name in ("item", "__int__", "__index__"):
+            mp.setattr(torch.Tensor, name, lambda *args, **kwargs: pytest.fail("metadata scalar conversion"))
+        coord_tensor_map = executor._unpack_tiles(
+            [meta for _, meta in packed], [tiles for tiles, _ in packed], grid_spec, {0: (0, 0), 1: (0, 1), 3: (1, 1)}
+        )
+        empty_map = executor._unpack_tiles(
+            [meta for _, meta in empty_packed], [tiles for tiles, _ in empty_packed], grid_spec, {}
+        )
+
+    expected = (((0, 0), local_results[0][0][1]), ((0, 1), local_results[1][0][1]), ((1, 1), local_results[0][1][1]))
+    assert set(coord_tensor_map) == {key for key, _ in expected}
+    assert all(torch.equal(coord_tensor_map[key], value) for key, value in expected)
+    assert empty_map == {}
+    assert all(
+        tiles.shape == (0, 2, 3, 4) and meta.shape == (0, 3) and meta.dtype == control_dtype
+        for tiles, meta in empty_packed
+    )
+
+
+def test_unpack_tiles_batches_non_cpu_metadata_copy(monkeypatch):
+    executor = DistributedVaeExecutor()
+    executor.world_size = 3
+    grid_spec = GridSpec(split_dims=(1, 2), grid_shape=(2, 2))
+
+    class _FakeMetaTensor:
+        device = torch.device("meta")
+
+        def __init__(self, rows):
+            self.rows = rows
+            self.shape = (len(rows), 3)
+            self.cpu_calls = 0
+
+        def cpu(self):
+            self.cpu_calls += 1
+            return self
+
+        def tolist(self):
+            return self.rows
+
+    fake_meta = [_FakeMetaTensor([[0, 2, 3], [-1, -1, -1]]), _FakeMetaTensor([]), _FakeMetaTensor([[1, 3, 2]])]
+    tile_gather = [torch.zeros(shape) for shape in ((2, 2, 3, 4), (0, 2, 3, 4), (1, 2, 3, 4))]
+    tile_gather[0][0, :, :2, :3] = torch.arange(12, dtype=torch.float32).reshape(2, 2, 3)
+    tile_gather[2][0, :, :3, :2] = torch.arange(12, 24, dtype=torch.float32).reshape(2, 3, 2)
+    cat_calls = []
+    batched = None
+
+    def fake_cat(tensors, dim):
+        nonlocal batched
+        cat_calls.append((tensors, dim))
+        batched = _FakeMetaTensor([row for tensor in tensors for row in tensor.rows])
+        return batched
+
+    monkeypatch.setattr(torch, "cat", fake_cat)
+    coord_tensor_map = executor._unpack_tiles(fake_meta, tile_gather, grid_spec, {0: (0, 0), 1: (0, 1)})
+    assert len(cat_calls) == 1 and cat_calls[0][1] == 0
+    assert sum(meta.cpu_calls for meta in fake_meta) == 0
+    assert batched is not None and batched.cpu_calls == 1
+    assert set(coord_tensor_map) == {(0, 0), (0, 1)}
+    assert torch.equal(coord_tensor_map[(0, 0)], tile_gather[0][0, :, :2, :3])
+    assert torch.equal(coord_tensor_map[(0, 1)], tile_gather[2][0, :, :3, :2])
+
+
 def test_is_distributed_enabled():
     mixin = DummyMixin()
     assert mixin.is_distributed_enabled() is True
