@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Regression tests for OmniRequestState multimodal DELTA drain and consolidation guard."""
 
+import gc
 from dataclasses import dataclass
 from enum import Flag
 from types import SimpleNamespace
@@ -17,6 +18,7 @@ from vllm.v1.engine import EngineCoreEvent, EngineCoreEventType, FinishReason
 from vllm.v1.engine.detokenizer import IncrementalDetokenizer
 from vllm.v1.engine.logprobs import LogprobsProcessor
 from vllm.v1.engine.output_processor import OutputProcessor as VLLMOutputProcessor
+from vllm.v1.engine.output_processor import RequestState
 from vllm.v1.metrics.stats import (
     IterationStats,
     LoRARequestStates,
@@ -778,6 +780,119 @@ _NO_DETOK_STATE_KWARGS = {
 
 def _make_no_detok_state(output_kind: RequestOutputKind):
     return OmniRequestState(**_NO_DETOK_STATE_KWARGS, output_kind=output_kind)
+
+
+def test_streaming_update_without_detokenizer_updates_state_locally(monkeypatch):
+    state = OmniRequestState(
+        **{
+            **_NO_DETOK_STATE_KWARGS,
+            "prompt": "hello",
+            "prompt_token_ids": [1, 2],
+            "collect_stats": True,
+        },
+        output_kind=RequestOutputKind.DELTA,
+    )
+    previous = state.make_request_output([], None, None, None)
+    assert previous is not None
+    state._previous_prompt = None
+    state.streaming_output_start = 7
+    state.is_prefilling = False
+    state.native_text_stats.num_generation_tokens = 3
+    monkeypatch.setattr(
+        RequestState,
+        "apply_streaming_update",
+        lambda *_args, **_kwargs: pytest.fail("must not delegate when detokenizer is None"),
+    )
+
+    update = SimpleNamespace(
+        final=False,
+        prompt=" world",
+        prompt_token_ids=np.asarray([3, 4], dtype=np.int32),
+        arrival_time=12.5,
+    )
+    state.apply_streaming_update(update)
+
+    assert isinstance(update.prompt_token_ids, list) and update.prompt_token_ids == [3, 4]
+    assert state.prompt == "hello world"
+    assert state.prompt_token_ids == [1, 2, 3, 4]
+    assert state.prompt_len == 4
+    assert not gc.is_tracked(state.prompt_token_ids)
+    assert previous.prompt_token_ids == [1, 2]
+    assert previous.prompt_token_ids is not state.prompt_token_ids
+    assert state._previous_prompt == ("hello", previous.prompt_token_ids, 7)
+    assert state.streaming_input is True
+    assert state.is_prefilling is True
+    assert state.stats is not None and state.stats.arrival_time == 12.5
+    assert state.native_text_stats.arrival_time == 12.5
+    assert state.native_text_stats.num_generation_tokens == 0
+
+    terminal = SimpleNamespace(final=True, prompt=None, prompt_token_ids=None, arrival_time=15.0)
+    state.apply_streaming_update(terminal)
+
+    assert state.streaming_input is False
+    assert state.prompt == "hello world"
+    assert state.prompt_token_ids == [1, 2, 3, 4]
+    assert state.prompt_len == 4
+    assert state.stats is not None and state.stats.arrival_time == 15.0
+    assert state.native_text_stats.arrival_time == 15.0
+
+
+def test_streaming_update_without_detokenizer_handles_none_and_v036_state(monkeypatch):
+    state = _make_no_detok_state(RequestOutputKind.DELTA)
+    state.prompt_token_ids = None
+    state.is_prefilling = False
+    if hasattr(state, "_previous_prompt"):
+        delattr(state, "_previous_prompt")
+    monkeypatch.setattr(
+        RequestState,
+        "apply_streaming_update",
+        lambda *_args, **_kwargs: pytest.fail("must not delegate when detokenizer is None"),
+    )
+
+    state.apply_streaming_update(SimpleNamespace(final=True, prompt="tail", prompt_token_ids=None, arrival_time=None))
+
+    assert not hasattr(state, "_previous_prompt")
+    assert state.stats is None
+    assert state.prompt == "tail"
+    assert state.prompt_token_ids == []
+    assert state.prompt_len == 0
+    assert not gc.is_tracked(state.prompt_token_ids)
+    assert state.streaming_input is False
+    assert state.is_prefilling is True
+    assert state.native_text_stats.arrival_time == 0.0
+
+
+def test_streaming_update_with_detokenizer_delegates_to_base(monkeypatch):
+    state = OmniRequestState(
+        **{**_DEFAULT_STATE_KWARGS, "prompt_token_ids": [0]},
+        output_kind=RequestOutputKind.DELTA,
+    )
+    state.is_prefilling = False
+    state.native_text_stats.num_generation_tokens = 3
+    calls = []
+    orig = RequestState.apply_streaming_update
+
+    def spy(self, upd):
+        calls.append((self, upd, type(upd.prompt_token_ids), list(upd.prompt_token_ids)))
+        return orig(self, upd)
+
+    monkeypatch.setattr(RequestState, "apply_streaming_update", spy)
+    update = SimpleNamespace(
+        final=False,
+        prompt=" world",
+        prompt_token_ids=np.asarray([3, 4], dtype=np.int32),
+        arrival_time=12.5,
+    )
+    state.apply_streaming_update(update)
+
+    assert calls == [(state, update, list, [3, 4])]
+    assert state.prompt == " world"
+    assert state.prompt_token_ids == [0, 3, 4]
+    assert state.prompt_len == 3
+    assert state.streaming_input is True
+    assert state.is_prefilling is True
+    assert state.native_text_stats.arrival_time == 12.5
+    assert state.native_text_stats.num_generation_tokens == 0
 
 
 def test_token_id_delta_retains_ids_and_latents_until_final_consolidation(mocker):
