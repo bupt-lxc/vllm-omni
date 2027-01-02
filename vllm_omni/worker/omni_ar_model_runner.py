@@ -1755,7 +1755,12 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
         self.copy_event.record(self.copy_stream)
 
     def get_output(self) -> OmniModelRunnerOutput:
-        self.copy_event.synchronize()
+        try:
+            self.copy_event.synchronize()
+        finally:
+            if (take := self.take_kv_transfer_results) is not None:
+                self.take_kv_transfer_results = None
+                take(self.model_runner_output)
 
         # Sampled token ids
         sampled_token_ids: list[list[int]] = self.sampled_token_ids_np.tolist()
@@ -1891,8 +1896,6 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
                 if output.multimodal_outputs is not None:
                     output.multimodal_outputs[index] = {}
 
-        if self.take_kv_transfer_results is not None:
-            self.take_kv_transfer_results(self.model_runner_output)
         if self._finalize_output is not None:
             return self._finalize_output(self.model_runner_output)
         return self.model_runner_output

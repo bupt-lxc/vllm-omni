@@ -473,10 +473,14 @@ def test_sample_tokens_cpu_sync_owns_outputs_and_runs_connector_last():
     assert torch.equal(result.multimodal_outputs[0]["codes.audio"], torch.arange(4, dtype=torch.float32))
 
 
-def test_sample_tokens_uses_async_output_for_cuda_and_snapshots_req_ids(monkeypatch):
+@pytest.mark.parametrize("has_cuda_tensor", [True, False])
+def test_sample_tokens_uses_async_output_for_cuda_and_snapshots_req_ids(monkeypatch, has_cuda_tensor):
     from vllm_omni.worker import omni_generation_model_runner as generation_runner
 
-    output = OmniOutput(text_hidden_states=torch.zeros(1), multimodal_outputs={"model_outputs": [torch.randn(4)]})
+    output = OmniOutput(
+        text_hidden_states=torch.zeros(1),
+        multimodal_outputs={"model_outputs": [torch.randn(4)]} if has_cuda_tensor else {},
+    )
     runner = _make_runner(output, num_reqs=1)
     runner.device = SimpleNamespace(type="cuda")
     runner.main_stream = object()
@@ -484,7 +488,9 @@ def test_sample_tokens_uses_async_output_for_cuda_and_snapshots_req_ids(monkeypa
     runner.model_config.async_chunk = True
     runner._release_generation_slots = MagicMock()
     runner._finalize_native_data_plane_output = MagicMock()
-    monkeypatch.setattr(generation_runner, "_contains_cuda_tensor", lambda _: True)
+    take_kv_transfer_results = MagicMock()
+    runner.kv_connector.transfer_results_taker = MagicMock(return_value=take_kv_transfer_results)
+    monkeypatch.setattr(generation_runner, "_contains_cuda_tensor", lambda _: has_cuda_tensor)
     captured = {}
 
     class _FakeAsyncOutput:
@@ -497,11 +503,60 @@ def test_sample_tokens_uses_async_output_for_cuda_and_snapshots_req_ids(monkeypa
 
     assert isinstance(result, _FakeAsyncOutput)
     assert captured["finalize_output"] is runner._finalize_native_data_plane_output
+    assert captured["take_kv_transfer_results"] is take_kv_transfer_results
     assert captured["model_runner_output"].sampled_token_ids == [[]]
     runner._release_generation_slots.assert_called_once()
     output_req_ids = captured["model_runner_output"].req_ids
     input_batch.req_ids[0] = "reused"  # snapshot must insulate the published output
     assert output_req_ids == ["req-0"]
+    runner.kv_connector.transfer_results_taker.assert_called_once_with()
+    runner.kv_connector.post_forward.assert_called_once_with({"finished"})
+
+
+@pytest.mark.parametrize(
+    ("device_type", "sync_raises"),
+    [("cpu", False), ("npu", False), ("npu", True)],
+)
+def test_sample_tokens_sync_takes_kv_results_in_order(device_type, sync_raises):
+    output = OmniOutput(text_hidden_states=torch.empty(0), multimodal_outputs={})
+    runner = _make_runner(output, num_reqs=1)
+    runner.device = SimpleNamespace(type=device_type)
+    events: list[object] = []
+
+    def synchronize():
+        events.append("synchronize")
+        if sync_raises:
+            raise RuntimeError("sync failed")
+
+    def record_taker():
+        events.append(("taker", None))
+        return take_kv_transfer_results
+
+    def record_finalize(value):
+        events.append(("finalize", value))
+        return value
+
+    runner.main_stream = SimpleNamespace(synchronize=synchronize)
+    take_kv_transfer_results = MagicMock(side_effect=lambda value: events.append(("take", value)))
+    runner.kv_connector.transfer_results_taker = MagicMock(side_effect=record_taker)
+    runner.kv_connector.post_forward.side_effect = lambda _finished: events.append(("post", None))
+    runner._reserve_native_data_plane_outputs = MagicMock(side_effect=lambda value: events.append(("reserve", value)))
+    runner._finalize_native_data_plane_output = MagicMock(side_effect=record_finalize)
+
+    if sync_raises:
+        with pytest.raises(RuntimeError, match="sync failed"):
+            OmniGenerationModelRunner.sample_tokens(runner)
+    else:
+        OmniGenerationModelRunner.sample_tokens(runner)
+
+    expected = ["taker", "post"]
+    if device_type != "cpu":
+        expected.append("synchronize")
+    expected.append("take")
+    if not sync_raises:
+        expected.extend(("reserve", "finalize"))
+    assert [event[0] if isinstance(event, tuple) else event for event in events] == expected
+    take_kv_transfer_results.assert_called_once()
 
 
 def test_generation_aux_output_copies_and_materializes_without_sampling(monkeypatch):
@@ -541,6 +596,36 @@ def test_generation_aux_output_copies_and_materializes_without_sampling(monkeypa
 
     assert result.sampled_token_ids == [[]]
     np.testing.assert_array_equal(result.aux_output_connector_output["req-0"].rows, [[2, 3]])
+
+
+def test_generation_async_output_takes_kv_results_once_when_copy_sync_fails(monkeypatch):
+    from vllm_omni.worker import omni_generation_model_runner as module
+
+    copy_event = SimpleNamespace(
+        record=lambda _s: None,
+        synchronize=MagicMock(side_effect=RuntimeError("copy failed")),
+    )
+    monkeypatch.setattr(torch.cuda, "Event", lambda **_kw: copy_event)
+    monkeypatch.setattr(torch.cuda, "stream", lambda _s: nullcontext())
+    monkeypatch.setattr(module, "_async_copy_mm", lambda *a, **kw: {})
+    kv_output = object()
+    output = OmniModelRunnerOutput(req_ids=["req-0"], sampled_token_ids=[[]])
+    take_kv_transfer_results = MagicMock(side_effect=lambda value: setattr(value, "kv_connector_output", kv_output))
+    async_output = module.OmniGenerationAsyncOutput(
+        model_runner_output=output,
+        multimodal_outputs={},
+        num_reqs=1,
+        main_stream=object(),
+        copy_stream=SimpleNamespace(wait_stream=lambda _s: None),
+        take_kv_transfer_results=take_kv_transfer_results,
+    )
+
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="copy failed"):
+            async_output.get_output()
+
+    take_kv_transfer_results.assert_called_once_with(output)
+    assert async_output.get_kv_connector_output() is kv_output
 
 
 def test_pending_aux_output_forces_async_delivery_without_cuda_payload(monkeypatch):
