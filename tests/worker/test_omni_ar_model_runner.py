@@ -3,7 +3,7 @@
 
 """Unit tests for OmniARModelRunner v2: async output staging, snapshot ownership, payload slicing."""
 
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
@@ -341,6 +341,40 @@ def test_async_output_blocking_event_preserves_masks_and_aux_output(monkeypatch,
     np.testing.assert_array_equal(copied[0][1], [2, 0])
 
 
+@pytest.mark.cpu
+def test_async_output_passes_sample_counts_for_multirow_sampling_masks(monkeypatch) -> None:
+    monkeypatch.setattr(torch.accelerator, "set_stream", lambda _stream: None)
+    masks = SamplingMaskTensors(
+        token_ids=torch.tensor(
+            [[0, 1], [10, 11], [20, 21], [30, 31], [40, 41], [50, 51], [60, 61], [70, 71], [80, 81]],
+            dtype=torch.int32,
+        ),
+        packed_mask=torch.zeros((9, 1), dtype=torch.uint8),
+        counts=torch.tensor([2, 1, 1, 1, 2, 1, 1, 2, 2], dtype=torch.int32),
+        vocab_size=8,
+        rows_per_request=3,
+    )
+    num_sampled_tokens = torch.tensor([0, 1, 2])
+    sampler_output = SamplerOutput(
+        torch.tensor([[0, 0, 0], [1, 1, 1], [2, 2, 2]]),
+        None,
+        None,
+        num_sampled_tokens,
+        torch.zeros(3, dtype=torch.int32),
+        masks,
+    )
+    output = _async_output(
+        req_ids=("req-0", "req-1", "req-2"),
+        sampler_output=sampler_output,
+        num_sampled_tokens=num_sampled_tokens,
+        copy_event=_FakeEvent(),
+    ).get_output()
+
+    assert output.sampling_masks.to_nested_list() == [[30], [60], [70, 71]]
+    np.testing.assert_array_equal(output.sampling_masks.offsets, [0, 1, 2, 4])
+    assert output.sampling_masks.cu_num_generated_tokens == [0, 0, 1, 3]
+
+
 @pytest.mark.parametrize("has_audio", [False, True])
 @pytest.mark.parametrize("include_hidden", [False, True])
 @pytest.mark.cpu
@@ -665,6 +699,7 @@ def two_request_ar_runner(monkeypatch):
     )
     runner._kv_extracted_req_ids = runner._last_aux_output = runner._last_multimodal_outputs = None
     runner.is_last_pp_rank, runner.pp_handler, runner.check_ep_fault = True, None, False
+    runner.pcp_manager = None
     runner.aux_output_connector = None
     runner.model_config = SimpleNamespace(async_chunk=False)
     runner.vllm_config = SimpleNamespace(
@@ -844,12 +879,14 @@ def test_speculative_load_requires_verifier_only_on_final_rank(monkeypatch, step
 
 
 @pytest.mark.parametrize("scheduled", [0, 3, 7])
+@pytest.mark.cpu
 def test_speculative_proposal_preserves_aux_and_publishes_scheduled_drafts(monkeypatch, scheduled):
     runner = OmniARModelRunner.__new__(OmniARModelRunner)
     runner.num_speculative_steps = 7
-    runner._draft_workspace_lane = object()
+    runner._draft_workspace_lane = 1
     runner.model = object()
     runner.pp_handler = None
+    runner.pcp_manager = None
     runner.adaptive_verification = None
     proposed = torch.arange(14).reshape(2, 7)
     runner.speculator = SimpleNamespace(propose=MagicMock(return_value=proposed.clone()))
@@ -874,7 +911,6 @@ def test_speculative_proposal_preserves_aux_and_publishes_scheduled_drafts(monke
         slot_mappings_by_layer=object(),
         dp_sync_state=None,
     )
-    monkeypatch.setattr(omni_ar_model_runner, "use_workspace_lane", lambda lane: nullcontext())
     monkeypatch.setattr(omni_ar_model_runner, "get_drafter_hidden_states", lambda model, hidden: hidden)
     accepted, rejected = torch.tensor([2, 3]), torch.tensor([5, 4])
     runner._propose_draft_tokens(batch, state, accepted, rejected, None)
@@ -888,6 +924,92 @@ def test_speculative_proposal_preserves_aux_and_publishes_scheduled_drafts(monke
     published_batch, published = runner.draft_tokens_handler.set_draft_tokens.call_args.args
     assert published_batch is batch
     torch.testing.assert_close(published, expected[:, :scheduled])
+
+
+@pytest.mark.parametrize("num_spec_tokens", [2, 0])
+@pytest.mark.cpu
+def test_propose_drafts_prepares_syncs_pcp_and_broadcasts_scheduled_slots(monkeypatch, num_spec_tokens):
+    from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
+
+    events = []
+    proposed = torch.tensor([[7, 8, 9], [4, 5, 6]])
+    num_sampled = torch.tensor([1, 1])
+    num_rejected = torch.tensor([0, 0])
+    draft_logits = object()
+    speculator = MagicMock(spec=DraftModelSpeculator)
+    speculator.draft_logits = draft_logits
+
+    runner = OmniARModelRunner.__new__(OmniARModelRunner)
+    runner.num_speculative_steps = 3
+    runner.model = object()
+    runner.pp_handler = MagicMock()
+    runner.adaptive_verification = None
+    runner.speculator = speculator
+    runner.sampler = SimpleNamespace(
+        sampling_states=SimpleNamespace(
+            draft_temperature=SimpleNamespace(gpu="draft_temperature"),
+            seeds=SimpleNamespace(gpu="seeds"),
+        )
+    )
+    runner.req_states = SimpleNamespace(
+        draft_tokens=torch.full((3, 3), -9),
+        last_sampled_tokens="last",
+        next_prefill_tokens="next",
+    )
+    runner.draft_tokens_handler = SimpleNamespace(set_draft_tokens=MagicMock())
+    batch = SimpleNamespace(idx_mapping=torch.tensor([2, 0]))
+    draft = omni_ar_model_runner.DraftInputs(
+        num_spec_tokens=num_spec_tokens,
+        hidden_states=torch.zeros(2, 2),
+        aux_hidden_states=None,
+        attn_metadata="attn",
+        slot_mappings_by_layer="slots",
+        dp_sync_state=None,
+    )
+
+    def record_propose(*_, **__):
+        events.append("propose")
+        return proposed.clone()
+
+    speculator.prepare_propose.side_effect = lambda *_: events.append("prepare")
+    speculator.propose.side_effect = record_propose
+
+    @contextmanager
+    def draft_context():
+        events.append("context_enter")
+        yield
+        events.append("context_exit")
+
+    def sync_drafts(draft_tokens, idx_mapping, synced_logits):
+        torch.testing.assert_close(draft_tokens, proposed)
+        assert idx_mapping is batch.idx_mapping
+        assert synced_logits is draft_logits
+        events.append("sync")
+        draft_tokens.add_(10)
+
+    monkeypatch.setattr(runner, "draft_context", draft_context)
+    runner.pcp_manager = SimpleNamespace(sync_drafts=sync_drafts)
+    monkeypatch.setattr(omni_ar_model_runner, "get_drafter_hidden_states", lambda model, hidden: hidden)
+
+    runner._propose_draft_tokens(batch, draft, num_sampled, num_rejected, None)
+
+    assert events == ["prepare", "context_enter", "propose", "context_exit", "sync"]
+    speculator.prepare_propose.assert_called_once_with(batch, num_sampled, num_rejected, runner.sampler)
+    speculator.observe_verification.assert_not_called()
+    expected = proposed + 10
+    expected[:, num_spec_tokens:] = -1
+    torch.testing.assert_close(runner.req_states.draft_tokens[batch.idx_mapping], expected)
+    assert (runner.req_states.draft_tokens[1] == -9).all()
+    published_batch, published = runner.draft_tokens_handler.set_draft_tokens.call_args.args
+    assert published_batch is batch
+    torch.testing.assert_close(published, expected[:, :num_spec_tokens])
+    if num_spec_tokens > 0:
+        runner.pp_handler.broadcast_drafts.assert_called_once()
+        (broadcasted,) = runner.pp_handler.broadcast_drafts.call_args.args
+        assert runner.pp_handler.broadcast_drafts.call_args.kwargs == {}
+        torch.testing.assert_close(broadcasted, expected)
+    else:
+        runner.pp_handler.broadcast_drafts.assert_not_called()
 
 
 @pytest.mark.cpu

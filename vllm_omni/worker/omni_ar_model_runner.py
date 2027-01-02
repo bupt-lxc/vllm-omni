@@ -29,11 +29,9 @@ from vllm.model_executor.layers.fused_moe.all2all_utils import (
 from vllm.utils.torch_utils import PIN_MEMORY
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.outputs import AsyncModelRunnerOutput, KVConnectorOutput, ModelRunnerOutput
-from vllm.v1.watermarking.gpu_sampler import GPUWatermarkSampler
 from vllm.v1.worker.gpu.eplb_utils import step_eplb_after
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.gpu.spec_decode.utils import get_drafter_hidden_states
-from vllm.v1.worker.workspace import use_workspace_lane
 
 from vllm_omni.core.sched.omni_scheduling_coordinator import uses_native_resumable_speech
 from vllm_omni.data_entry_keys import (
@@ -788,11 +786,9 @@ class OmniARModelRunner(OmniGPUModelRunner):
         if self.speculator is not None:
             assert self.sampler is not None
             if isinstance(self.speculator, DraftModelSpeculator):
-                self.speculator.observe_verification(input_batch.idx_mapping, num_sampled, num_rejected)
+                self.speculator.prepare_propose(input_batch, num_sampled, num_rejected, self.sampler)
             spec_hidden_states = get_drafter_hidden_states(self.model, draft.hidden_states)
-            if isinstance(self.sampler, GPUWatermarkSampler):
-                self.speculator.prepare_watermarking(self.sampler, input_batch.idx_mapping)
-            with use_workspace_lane(self._draft_workspace_lane):
+            with self.draft_context():
                 draft_tokens = self.speculator.propose(
                     input_batch,
                     draft.attn_metadata,
@@ -809,18 +805,21 @@ class OmniARModelRunner(OmniGPUModelRunner):
                     dp_sync_state=draft.dp_sync_state,
                     mm_inputs=mm_inputs,
                 )
+            if self.pcp_manager is not None:
+                self.pcp_manager.sync_drafts(draft_tokens, input_batch.idx_mapping, self.speculator.draft_logits)
             if num_spec_tokens < self.num_speculative_steps:
                 draft_tokens[:, num_spec_tokens:] = -1
             self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
             if self.adaptive_verification is not None:
                 self.adaptive_verification.record_confidences(self.speculator.draft_token_confidence_probs, input_batch)
 
+        draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
         self.draft_tokens_handler.set_draft_tokens(
             input_batch,
-            self.req_states.draft_tokens[input_batch.idx_mapping, :num_spec_tokens],
+            draft_tokens[:, :num_spec_tokens],
         )
-        if self.pp_handler is not None:
-            self.pp_handler.broadcast_drafts(self.req_states.draft_tokens, input_batch)
+        if self.pp_handler is not None and num_spec_tokens > 0:
+            self.pp_handler.broadcast_drafts(draft_tokens)
 
     def _collect_hidden_state_slices(
         self, text_hidden: torch.Tensor | None, input_batch: Any
@@ -1764,7 +1763,7 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
             del token_ids[num_tokens:]
         self.model_runner_output.sampled_token_ids = sampled_token_ids
         if self.sampling_mask_tensors is not None:
-            self.model_runner_output.sampling_masks = self.sampling_mask_tensors.tolists()
+            self.model_runner_output.sampling_masks = self.sampling_mask_tensors.tolists(self.num_sampled_tokens_np)
         if self.pending_aux_output is not None:
             self.model_runner_output.aux_output_connector_output = self.pending_aux_output.process_output()
         self.model_runner_output.sampled_token_ids_materialized = True
