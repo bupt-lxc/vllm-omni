@@ -15,10 +15,17 @@ import torch.multiprocessing as mp
 from diffusers.models.autoencoders import AutoencoderKLQwenImage
 
 from vllm_omni.diffusion import registry
-from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
+from vllm_omni.diffusion.data import (
+    DiffusionParallelConfig,
+    OmniDiffusionConfig,
+    uses_rank_local_dp_concurrency,
+)
 from vllm_omni.diffusion.distributed.autoencoders import qwen_spatial_shard, wan_spatial_shard
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_qwenimage import DistributedAutoencoderKLQwenImage
-from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor import DistributedVaeExecutor
+from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor import (
+    DistributedVaeExecutor,
+    DistributedVaeMixin,
+)
 from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath import (
     REPORT_ATTR,
     WanVaeFastPathReport,
@@ -70,8 +77,7 @@ def test_uninitialized_spatial_decode_rejected(mode):
 
 
 @pytest.mark.parametrize("mode", ["spatial_shard_height", "spatial_shard_width"])
-@pytest.mark.parametrize("dp_size", [1, 2], ids=["shared-request", "rank-local-requests"])
-def test_registry_qwen_spatial_shard_requires_shared_request(monkeypatch, mode, dp_size):
+def test_registry_qwen_spatial_shard_allows_shared_request(monkeypatch, mode):
     class Pipeline(torch.nn.Module):
         def __init__(self, od_config):
             super().__init__()
@@ -82,8 +88,8 @@ def test_registry_qwen_spatial_shard_requires_shared_request(monkeypatch, mode, 
     config = OmniDiffusionConfig(
         model_class_name="test_qwen_vae",
         parallel_config=DiffusionParallelConfig(
-            data_parallel_size=dp_size,
-            ulysses_degree=2 if dp_size == 1 else 1,
+            data_parallel_size=1,
+            ulysses_degree=2,
             vae_patch_parallel_size=2,
             vae_parallel_mode=mode,
         ),
@@ -93,12 +99,129 @@ def test_registry_qwen_spatial_shard_requires_shared_request(monkeypatch, mode, 
             "layer_options": {"dit": {"weight_transfer": "allgather"}},
         },
     )
-    if dp_size == 2:
-        with pytest.raises(ValueError, match="rank-local DP"):
-            registry.initialize_model(config)
+    executor = registry.initialize_model(config).vae.distributed_executor
+    assert (executor.parallel_size, executor.parallel_mode) == (2, mode)
+
+
+@pytest.mark.parametrize(
+    ("mode", "parallel_kwargs", "num_gpus", "offload_kwargs"),
+    [
+        (
+            "tile",
+            {"data_parallel_size": 2},
+            None,
+            {
+                "diffusion_offload_config": {
+                    "mode": "layer",
+                    "components": ["dit"],
+                    "layer_options": {"dit": {"weight_transfer": "allgather"}},
+                }
+            },
+        ),
+        (
+            "spatial_shard_height",
+            {"data_parallel_size": None},
+            2,
+            {"enable_distributed_layerwise_offload": True},
+        ),
+        (
+            "tile",
+            {"data_parallel_size": 2},
+            None,
+            {
+                "diffusion_offload_config": {
+                    "mode": "layer",
+                    "components": ["text_encoder"],
+                    "layer_options": {"text_encoder": {"weight_transfer": "allgather"}},
+                }
+            },
+        ),
+    ],
+    ids=["tile-explicit-dp-dit-allgather", "spatial-resolved-dp-legacy-dlo", "tile-text-encoder-allgather"],
+)
+def test_omni_config_rejects_rank_local_dp_with_vae_patch_parallel(mode, parallel_kwargs, num_gpus, offload_kwargs):
+    with pytest.raises(ValueError, match="rank-local DP concurrency"):
+        OmniDiffusionConfig(
+            parallel_config=DiffusionParallelConfig(
+                **parallel_kwargs,
+                vae_patch_parallel_size=2,
+                vae_parallel_mode=mode,
+            ),
+            num_gpus=num_gpus,
+            **offload_kwargs,
+        )
+
+
+def test_omni_config_allows_non_conflicting_dp_and_vae_parallel():
+    rank_local = OmniDiffusionConfig(
+        parallel_config=DiffusionParallelConfig(data_parallel_size=2, vae_patch_parallel_size=2),
+        diffusion_offload_config={
+            "mode": "layer",
+            "components": ["dit"],
+            "layer_options": {"dit": {"weight_transfer": "rank-local"}},
+        },
+    )
+    assert (
+        rank_local.parallel_config.data_parallel_size,
+        rank_local.parallel_config.vae_patch_parallel_size,
+    ) == (2, 2)
+    assert not uses_rank_local_dp_concurrency(rank_local)
+
+    single_vae_rank_local = OmniDiffusionConfig(
+        parallel_config=DiffusionParallelConfig(data_parallel_size=2, vae_patch_parallel_size=1),
+        diffusion_offload_config={
+            "mode": "layer",
+            "components": ["dit"],
+            "layer_options": {"dit": {"weight_transfer": "allgather"}},
+        },
+    )
+    assert (
+        single_vae_rank_local.parallel_config.data_parallel_size,
+        single_vae_rank_local.parallel_config.vae_patch_parallel_size,
+    ) == (2, 1)
+    assert uses_rank_local_dp_concurrency(single_vae_rank_local)
+
+
+@pytest.mark.parametrize(
+    ("mode", "vae_kind"),
+    [("tile", "mixin"), ("spatial_shard_height", "handles")],
+    ids=["mixin-tile", "handles-spatial-shard"],
+)
+def test_registry_rejects_mutated_rank_local_dp_with_vae_patch_parallel(monkeypatch, mode, vae_kind):
+    if vae_kind == "mixin":
+
+        class GenericVae(torch.nn.Module, DistributedVaeMixin):
+            pass
+
+        vae = GenericVae()
     else:
-        executor = registry.initialize_model(config).vae.distributed_executor
-        assert (executor.parallel_size, executor.parallel_mode) == (2, mode)
+        vae = torch.nn.Identity()
+
+    class Pipeline(torch.nn.Module):
+        def __init__(self, od_config):
+            super().__init__()
+            self.vae = vae
+
+    if vae_kind == "handles":
+        Pipeline.handles_vae_patch_parallel = True
+    monkeypatch.setattr(registry.DiffusionModelRegistry, "_try_load_model_cls", lambda _: Pipeline)
+    config = OmniDiffusionConfig(
+        model_class_name="mutated_rank_local_vae",
+        parallel_config=DiffusionParallelConfig(
+            data_parallel_size=2,
+            vae_patch_parallel_size=1,
+            vae_parallel_mode=mode,
+        ),
+        diffusion_offload_config={
+            "mode": "layer",
+            "components": ["dit"],
+            "layer_options": {"dit": {"weight_transfer": "allgather"}},
+        },
+    )
+    config.parallel_config.vae_patch_parallel_size = 2
+
+    with pytest.raises(ValueError, match="rank-local DP concurrency"):
+        registry.initialize_model(config)
 
 
 def test_patch_modules_reuses_loaded_convolution_parameters():
