@@ -806,23 +806,27 @@ class AutoencoderKLQwenImage(ModelMixin, AutoencoderMixin, ConfigMixin, FromOrig
         if self.use_tiling and (width > self.tile_sample_min_width or height > self.tile_sample_min_height):
             return self.tiled_encode(x)
 
-        self.clear_cache()
         iter_ = 1 + (num_frame - 1) // 4
-        for i in range(iter_):
-            self._enc_conv_idx = [0]
-            if i == 0:
-                out = self.encoder(x[:, :, :1, :, :], feat_cache=self._enc_feat_map, feat_idx=self._enc_conv_idx)
-            else:
-                out_ = self.encoder(
-                    x[:, :, 1 + 4 * (i - 1) : 1 + 4 * i, :, :],
-                    feat_cache=self._enc_feat_map,
-                    feat_idx=self._enc_conv_idx,
-                )
-                out = torch.cat([out, out_], 2)
+        if iter_ == 1:
+            return self.quant_conv(self.encoder(x[:, :, :1, :, :]))
 
-        enc = self.quant_conv(out)
         self.clear_cache()
-        return enc
+        try:
+            for i in range(iter_):
+                self._enc_conv_idx = [0]
+                if i == 0:
+                    out = self.encoder(x[:, :, :1, :, :], feat_cache=self._enc_feat_map, feat_idx=self._enc_conv_idx)
+                else:
+                    out_ = self.encoder(
+                        x[:, :, 1 + 4 * (i - 1) : 1 + 4 * i, :, :],
+                        feat_cache=self._enc_feat_map,
+                        feat_idx=self._enc_conv_idx,
+                    )
+                    out = torch.cat([out, out_], 2)
+
+            return self.quant_conv(out)
+        finally:
+            self.clear_cache()
 
     @apply_forward_hook
     def encode(
@@ -859,22 +863,32 @@ class AutoencoderKLQwenImage(ModelMixin, AutoencoderMixin, ConfigMixin, FromOrig
         if self.use_tiling and (width > tile_latent_min_width or height > tile_latent_min_height):
             return self.tiled_decode(z, return_dict=return_dict)
 
-        self.clear_cache()
-        x = self.post_quant_conv(z)
-        for i in range(num_frame):
-            self._conv_idx = [0]
-            if i == 0:
-                out = self.decoder(x[:, :, i : i + 1, :, :], feat_cache=self._feat_map, feat_idx=self._conv_idx)
-            else:
-                out_ = self.decoder(x[:, :, i : i + 1, :, :], feat_cache=self._feat_map, feat_idx=self._conv_idx)
-                out = torch.cat([out, out_], 2)
+        if num_frame == 1:
+            out = self.decoder(self.post_quant_conv(z))
+            out = torch.clamp(out, min=-1.0, max=1.0)
+            if not return_dict:
+                return (out,)
 
-        out = torch.clamp(out, min=-1.0, max=1.0)
-        self.clear_cache()
-        if not return_dict:
-            return (out,)
+            return DecoderOutput(sample=out)
 
-        return DecoderOutput(sample=out)
+        self.clear_cache()
+        try:
+            x = self.post_quant_conv(z)
+            for i in range(num_frame):
+                self._conv_idx = [0]
+                if i == 0:
+                    out = self.decoder(x[:, :, i : i + 1, :, :], feat_cache=self._feat_map, feat_idx=self._conv_idx)
+                else:
+                    out_ = self.decoder(x[:, :, i : i + 1, :, :], feat_cache=self._feat_map, feat_idx=self._conv_idx)
+                    out = torch.cat([out, out_], 2)
+
+            out = torch.clamp(out, min=-1.0, max=1.0)
+            if not return_dict:
+                return (out,)
+
+            return DecoderOutput(sample=out)
+        finally:
+            self.clear_cache()
 
     @apply_forward_hook
     def decode(self, z: torch.Tensor, return_dict: bool = True) -> DecoderOutput | torch.Tensor:
@@ -939,33 +953,42 @@ class AutoencoderKLQwenImage(ModelMixin, AutoencoderMixin, ConfigMixin, FromOrig
         blend_height = tile_latent_min_height - tile_latent_stride_height
         blend_width = tile_latent_min_width - tile_latent_stride_width
 
+        frame_range = 1 + (num_frames - 1) // 4
         # Split x into overlapping tiles and encode them separately.
         # The tiles have an overlap to avoid seams between tiles.
         rows = []
         for i in range(0, height, self.tile_sample_stride_height):
             row = []
             for j in range(0, width, self.tile_sample_stride_width):
-                self.clear_cache()
-                time = []
-                frame_range = 1 + (num_frames - 1) // 4
-                for k in range(frame_range):
-                    self._enc_conv_idx = [0]
-                    if k == 0:
-                        tile = x[:, :, :1, i : i + self.tile_sample_min_height, j : j + self.tile_sample_min_width]
-                    else:
-                        tile = x[
-                            :,
-                            :,
-                            1 + 4 * (k - 1) : 1 + 4 * k,
-                            i : i + self.tile_sample_min_height,
-                            j : j + self.tile_sample_min_width,
-                        ]
-                    tile = self.encoder(tile, feat_cache=self._enc_feat_map, feat_idx=self._enc_conv_idx)
-                    tile = self.quant_conv(tile)
-                    time.append(tile)
-                row.append(torch.cat(time, dim=2))
+                if frame_range == 1:
+                    tile = x[:, :, :1, i : i + self.tile_sample_min_height, j : j + self.tile_sample_min_width]
+                    tile = self.quant_conv(self.encoder(tile))
+                    row.append(tile)
+                else:
+                    self.clear_cache()
+                    try:
+                        time = []
+                        for k in range(frame_range):
+                            self._enc_conv_idx = [0]
+                            if k == 0:
+                                tile = x[
+                                    :, :, :1, i : i + self.tile_sample_min_height, j : j + self.tile_sample_min_width
+                                ]
+                            else:
+                                tile = x[
+                                    :,
+                                    :,
+                                    1 + 4 * (k - 1) : 1 + 4 * k,
+                                    i : i + self.tile_sample_min_height,
+                                    j : j + self.tile_sample_min_width,
+                                ]
+                            tile = self.encoder(tile, feat_cache=self._enc_feat_map, feat_idx=self._enc_conv_idx)
+                            tile = self.quant_conv(tile)
+                            time.append(tile)
+                        row.append(torch.cat(time, dim=2))
+                    finally:
+                        self.clear_cache()
             rows.append(row)
-        self.clear_cache()
 
         result_rows = []
         for i, row in enumerate(rows):
@@ -1015,17 +1038,24 @@ class AutoencoderKLQwenImage(ModelMixin, AutoencoderMixin, ConfigMixin, FromOrig
         for i in range(0, height, tile_latent_stride_height):
             row = []
             for j in range(0, width, tile_latent_stride_width):
-                self.clear_cache()
-                time = []
-                for k in range(num_frames):
-                    self._conv_idx = [0]
-                    tile = z[:, :, k : k + 1, i : i + tile_latent_min_height, j : j + tile_latent_min_width]
-                    tile = self.post_quant_conv(tile)
-                    decoded = self.decoder(tile, feat_cache=self._feat_map, feat_idx=self._conv_idx)
-                    time.append(decoded)
-                row.append(torch.cat(time, dim=2))
+                if num_frames == 1:
+                    tile = z[:, :, :1, i : i + tile_latent_min_height, j : j + tile_latent_min_width]
+                    decoded = self.decoder(self.post_quant_conv(tile))
+                    row.append(decoded)
+                else:
+                    self.clear_cache()
+                    try:
+                        time = []
+                        for k in range(num_frames):
+                            self._conv_idx = [0]
+                            tile = z[:, :, k : k + 1, i : i + tile_latent_min_height, j : j + tile_latent_min_width]
+                            tile = self.post_quant_conv(tile)
+                            decoded = self.decoder(tile, feat_cache=self._feat_map, feat_idx=self._conv_idx)
+                            time.append(decoded)
+                        row.append(torch.cat(time, dim=2))
+                    finally:
+                        self.clear_cache()
             rows.append(row)
-        self.clear_cache()
 
         result_rows = []
         for i, row in enumerate(rows):

@@ -277,6 +277,8 @@ def causal_conv_forward(self: WanCausalConv3d, x: torch.Tensor, cache_x: torch.T
         # fill + copy. Skipping it is the identity.
         return nn.Conv3d.forward(self, x)
     if _kernels_allowed(x) and (cache_x is None or (cache_x.device == x.device and cache_x.dtype == x.dtype)):
+        if cache_x is None and _can_first_frame_conv2d(self, x):
+            return _current_frame_conv2d(self, x, self.bias, channels_last=True)
         history = cache_x if padding[4] > 0 else None
         # Preferred: temporal concat only + cuDNN spatial padding, sharing the
         # cached call sites' verdicts, so hooked convolutions keep it too.
@@ -707,6 +709,24 @@ def _current_frame_conv2d(
     return F.conv2d(image, weight, bias, conv.stride[1:], padding, conv.dilation[1:], conv.groups).unsqueeze(2)
 
 
+def _can_first_frame_conv2d(conv: WanCausalConv3d, x: torch.Tensor) -> bool:
+    cfg = getattr(conv, CFG_ATTR, None)
+    return (
+        cfg is not None
+        and cfg.channels_last_activations
+        and x.dim() == 5
+        and x.shape[2] == 1
+        and x.dtype in _NORM_DTYPES
+        and conv.kernel_size in ((3, 3, 3), (3, 1, 1))
+        and conv.stride == (1, 1, 1)
+        and conv.dilation == (1, 1, 1)
+        and conv.groups == 1
+        and conv.padding == (0, 0, 0)
+        and conv.padding_mode == "zeros"
+        and tuple(conv._padding) == ((1, 1, 1, 1, 2, 0) if conv.kernel_size == (3, 3, 3) else (0, 0, 0, 0, 2, 0))
+    )
+
+
 def _first_frame_conv2d(
     conv: WanCausalConv3d,
     x: torch.Tensor,
@@ -724,20 +744,7 @@ def _first_frame_conv2d(
     that assembly); the fused and unfused encoders must pick the same kernel,
     or fp16 posteriors differ by an ulp.
     """
-    cfg = getattr(conv, CFG_ATTR, None)
-    if (
-        cfg is None
-        or not cfg.channels_last
-        or x.shape[2] != 1
-        or x.dtype not in _NORM_DTYPES
-        or conv.kernel_size not in ((3, 3, 3), (3, 1, 1))
-        or conv.stride != (1, 1, 1)
-        or conv.dilation != (1, 1, 1)
-        or conv.groups != 1
-        or conv.padding != (0, 0, 0)
-        or conv.padding_mode != "zeros"
-        or tuple(conv._padding) != ((1, 1, 1, 1, 2, 0) if conv.kernel_size == (3, 3, 3) else (0, 0, 0, 0, 2, 0))
-    ):
+    if not _can_first_frame_conv2d(conv, x):
         return None
     if next_cache is None:
         pair = dm.cat_time_5d(x, None, conv._padding[4], keep_cache_frames=CACHE_T)
