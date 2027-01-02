@@ -886,6 +886,41 @@ def test_inline_ref_audio_counts_when_the_talker_decodes_it(item):
     assert _identical(info, before)
 
 
+@pytest.mark.parametrize(
+    "payload, error",
+    [
+        pytest.param(
+            {"array": np.zeros(1024, dtype=np.float32), "sampling_rate": 24000},
+            None,
+            id="array-ndarray",
+        ),
+        pytest.param(
+            {"array": None, "wav": torch.zeros(1024), "sampling_rate": None, "sr": 24000},
+            None,
+            id="wav-tensor-after-none",
+        ),
+        pytest.param(
+            {"array": np.zeros(0, dtype=np.float32), "sampling_rate": 24000},
+            "ref_audio missing waveform",
+            id="empty-ndarray",
+        ),
+        pytest.param(
+            {"wav": torch.zeros(0), "sr": 24000},
+            "ref_audio missing waveform",
+            id="empty-tensor",
+        ),
+    ],
+)
+def test_decode_inline_ref_audio_dict_arrays_and_tensors(payload, error):
+    if error is None:
+        decoded, sr = Qwen3TTSPromptEmbedsBuilder.decode_inline_ref_audio(payload)
+        assert decoded.shape == (1024,)
+        assert sr == 24000
+    else:
+        with pytest.raises(TypeError, match=error):
+            Qwen3TTSPromptEmbedsBuilder.decode_inline_ref_audio(payload)
+
+
 def _lists(value):
     # What the engine core receives: msgpack has no tuple type, so a tuple arrives as a list.
     if isinstance(value, (list, tuple)):
