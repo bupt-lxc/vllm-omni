@@ -1046,9 +1046,10 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
                 self.aux_output_connector.begin_step(scheduler_output.aux_output_connector_metadata)
             if scheduler_output.total_num_scheduled_tokens == 0:
                 empty_output = self.kv_connector.no_forward(scheduler_output)
-                return self._attach_native_data_plane_signals(
+                output = self._attach_native_data_plane_signals(
                     self._merge_ec_connector_no_forward(scheduler_output, empty_output)
                 )
+                return self.kv_connector.add_kv_checksums(output)
 
         num_reqs = len(scheduler_output.num_scheduled_tokens)
         num_toks = scheduler_output.total_num_scheduled_tokens
@@ -1084,9 +1085,10 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
 
         if batch_desc.num_tokens == 0:
             empty_output = self.kv_connector.no_forward(scheduler_output)
-            return self._attach_native_data_plane_signals(
+            output = self._attach_native_data_plane_signals(
                 self._merge_ec_connector_no_forward(scheduler_output, empty_output)
             )
+            return self.kv_connector.add_kv_checksums(output)
 
         runner_assisted_request = None
         if (
