@@ -56,6 +56,11 @@ _PROFILE_UPDATE = (
     "the text, task_type ['Base'], {keys}, and the voice: the stored 'speaker', or a reference with "
     "'x_vector_only_mode' enabled or 'ref_text'"
 )
+_SCALAR_TYPES = frozenset((int, float, bool, str, bytes, type(None)))
+
+
+def _is_scalar_sequence(value: list[Any] | tuple[Any, ...]) -> bool:
+    return set(map(type, value)) <= _SCALAR_TYPES
 
 
 def _is_text(value: object) -> bool:
@@ -67,8 +72,10 @@ def _has_array(value: object) -> bool:
         return True
     if isinstance(value, dict):
         return any(_has_array(v) for v in value.values())
-    # A list starting with a plain number is taken as all numbers (e.g. a waveform) rather than walked.
-    if isinstance(value, (list, tuple)) and not (value and isinstance(value[0], (int, float))):
+    # Skip element-by-element recursion when every element is a plain scalar (e.g. a waveform).
+    if isinstance(value, (list, tuple)):
+        if _is_scalar_sequence(value):
+            return False
         return any(_has_array(v) for v in value)
     return False
 
@@ -98,11 +105,11 @@ def _reference_values(info: Mapping[str, Any]) -> dict[str, Any]:
 
 def _as_received(value: object) -> object:
     # The value as the engine core receives it: msgpack has no tuple type, so a tuple arrives as a list.
-    # Lists and dicts without a tuple inside are returned as they are, and, as in _has_array, a list or
-    # tuple starting with a plain number is taken as all numbers (a waveform) rather than walked. Arrays
-    # and tensors are left alone: _reaches_engine rejects the ones that do not arrive intact.
+    # Lists and dicts without a tuple inside are returned as they are, and sequences of plain scalars
+    # (e.g. a waveform) skip per-element recursion. Arrays and tensors are left alone: _reaches_engine
+    # rejects the ones that do not arrive intact.
     if isinstance(value, (list, tuple)):
-        if value and isinstance(value[0], (int, float)):
+        if _is_scalar_sequence(value):
             return list(value) if isinstance(value, tuple) else value
         items = [_as_received(v) for v in value]
         return items if isinstance(value, tuple) or any(a is not b for a, b in zip(items, value)) else value
