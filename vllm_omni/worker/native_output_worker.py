@@ -6,16 +6,26 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from threading import BoundedSemaphore, Lock
 from typing import Any
 
+from vllm.logger import init_logger
 from vllm.v1.outputs import AsyncModelRunnerOutput, KVConnectorOutput
+
+logger = init_logger(__name__)
 
 
 class NativeAsyncOutput(AsyncModelRunnerOutput):
     """Consume an ordered publication on the engine's owner thread."""
 
-    def __init__(self, future: Future, plane: Any, copy_event: Any) -> None:
+    def __init__(
+        self,
+        future: Future,
+        plane: Any,
+        copy_event: Any,
+        source: AsyncModelRunnerOutput | None = None,
+    ) -> None:
         self._future: Future | None = future
         self._plane = plane
         self.copy_event = copy_event
+        self._source: AsyncModelRunnerOutput | None = source
         self._resolved: Future = Future()
         # Filled when the worker future yields an output, before plane attach.
         # enqueue_output salvages this after get_output() raises.
@@ -32,12 +42,21 @@ class NativeAsyncOutput(AsyncModelRunnerOutput):
                 output.omni_connector_output = self._plane.get_omni_connector_output()
                 self._resolved.set_result(output)
             except Exception as error:
-                self._resolved.set_exception(error)
+                try:
+                    if self._kv_connector_output is None:
+                        get_kv_out = getattr(self._source, "get_kv_connector_output", None)
+                        if callable(get_kv_out):
+                            self._kv_connector_output = get_kv_out()
+                except Exception:
+                    logger.warning("Failed to salvage KV connector output after native output failure", exc_info=True)
+                finally:
+                    self._resolved.set_exception(error)
             finally:
                 if self._resolved.done():
                     # Do not retain raw snapshots or a callback bound to self.
                     self._future = None
                     self._plane = None
+                    self._source = None
         return self._resolved.result()
 
     def get_kv_connector_output(self) -> KVConnectorOutput | None:
@@ -57,7 +76,8 @@ class NativeAsyncOutput(AsyncModelRunnerOutput):
         try:
             output = future.result()
         except Exception:
-            return None
+            get_kv_out = getattr(getattr(self, "_source", None), "get_kv_connector_output", None)
+            return get_kv_out() if callable(get_kv_out) else None
         return getattr(output, "kv_connector_output", None)
 
 
@@ -109,7 +129,7 @@ class NativeOutputWorker:
             self._slots.release()
             raise
         future.add_done_callback(lambda _: self._slots.release())
-        return NativeAsyncOutput(future, plane, output.copy_event)
+        return NativeAsyncOutput(future, plane, output.copy_event, source=output)
 
     def close(self) -> None:
         with self._lock:
